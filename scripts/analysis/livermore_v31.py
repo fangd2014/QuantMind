@@ -141,7 +141,17 @@ def _read_quantdb_columns(
             [file_names],
         ).fetchall()
         available = [str(row[0]) for row in schema_rows]
-        selected = [column for column in wanted_columns if column in available]
+        # QuantDB files are produced by more than one adapter.  Some preserve
+        # vendor casing (for example ``Symbol``), so resolve requested fields
+        # case-insensitively while retaining their real Parquet names.
+        by_casefold = {column.casefold(): column for column in available}
+        selected = list(
+            dict.fromkeys(
+                actual
+                for column in wanted_columns
+                if (actual := by_casefold.get(column.casefold())) is not None
+            )
+        )
         if not selected:
             return pd.DataFrame(), available
         identifiers = ", ".join(f'"{column}"' for column in selected)
@@ -156,6 +166,39 @@ def _read_quantdb_columns(
         return pd.DataFrame(), [f"__read_error__:{type(exc).__name__}: {exc}"]
     finally:
         connection.close()
+
+
+def _find_column(frame: pd.DataFrame, candidates: tuple[str, ...]) -> str | None:
+    """Return the real frame column for the first case-insensitive alias."""
+    by_casefold = {str(column).casefold(): str(column) for column in frame.columns}
+    return next(
+        (
+            actual
+            for candidate in candidates
+            if (actual := by_casefold.get(candidate.casefold())) is not None
+        ),
+        None,
+    )
+
+
+def _parse_quantdb_datetime(values: pd.Series) -> pd.Series:
+    """Parse vendor dates without treating YYYYMMDD integers as Unix nanos."""
+    result = pd.Series(pd.NaT, index=values.index, dtype="datetime64[ns]")
+    if pd.api.types.is_datetime64_any_dtype(values):
+        return pd.to_datetime(values, errors="coerce").dt.tz_localize(None)
+
+    text = values.astype("string").str.strip().str.replace(r"\.0$", "", regex=True)
+    for pattern, date_format in ((r"\d{8}", "%Y%m%d"), (r"\d{14}", "%Y%m%d%H%M%S")):
+        mask = text.str.fullmatch(pattern, na=False)
+        if mask.any():
+            result.loc[mask] = pd.to_datetime(
+                text.loc[mask], format=date_format, errors="coerce"
+            )
+
+    remaining = result.isna() & text.notna() & (text != "")
+    if remaining.any():
+        result.loc[remaining] = pd.to_datetime(text.loc[remaining], errors="coerce")
+    return result
 
 
 def load_quantdb_index_history(
@@ -185,6 +228,7 @@ def load_quantdb_index_history(
         "code",
         "trade_date",
         "date",
+        "time",
         "dt",
         "close",
         "pct_change",
@@ -192,17 +236,11 @@ def load_quantdb_index_history(
     ]
     frame, available = _read_quantdb_columns(files, wanted)
     status["available_columns"] = available
-    symbol_column = next(
-        (
-            column
-            for column in ("symbol", "ts_code", "wind_code", "index_code", "code")
-            if column in frame
-        ),
-        None,
+    symbol_column = _find_column(
+        frame, ("symbol", "ts_code", "wind_code", "index_code", "code")
     )
-    date_column = next(
-        (column for column in ("trade_date", "date", "dt") if column in frame),
-        None,
+    date_column = _find_column(
+        frame, ("trade_date", "date", "time", "dt")
     )
     read_error = next(
         (
@@ -226,7 +264,7 @@ def load_quantdb_index_history(
         return pd.DataFrame(), status
     result = pd.DataFrame(
         {
-            "trade_date": pd.to_datetime(frame[date_column], errors="coerce"),
+            "trade_date": _parse_quantdb_datetime(frame[date_column]),
             "close": pd.to_numeric(frame["close"], errors="coerce"),
         }
     )
@@ -273,6 +311,7 @@ def load_quantdb_benchmark_history(
         "code",
         "trade_date",
         "date",
+        "time",
         "dt",
         "close",
         "pct_change",
@@ -291,17 +330,11 @@ def load_quantdb_benchmark_history(
     if read_error:
         status["reason"] = f"读取index_daily失败：{read_error}"
         return pd.DataFrame(), status
-    symbol_column = next(
-        (
-            column
-            for column in ("symbol", "ts_code", "wind_code", "index_code", "code")
-            if column in frame
-        ),
-        None,
+    symbol_column = _find_column(
+        frame, ("symbol", "ts_code", "wind_code", "index_code", "code")
     )
-    date_column = next(
-        (column for column in ("trade_date", "date", "dt") if column in frame),
-        None,
+    date_column = _find_column(
+        frame, ("trade_date", "date", "time", "dt")
     )
     if frame.empty or not symbol_column or not date_column or "close" not in frame:
         status["reason"] = "index_daily缺少代码、日期或收盘价字段"
@@ -309,7 +342,7 @@ def load_quantdb_benchmark_history(
     result = pd.DataFrame(
         {
             "benchmark_code": frame[symbol_column].map(normalize_symbol),
-            "trade_date": pd.to_datetime(frame[date_column], errors="coerce"),
+            "trade_date": _parse_quantdb_datetime(frame[date_column]),
             "close": pd.to_numeric(frame["close"], errors="coerce"),
         }
     )
@@ -471,45 +504,45 @@ def load_quantdb_financial_snapshots(
         "announce_ts",
         "ann_date",
         "announce_date",
+        "actual_ann_dt",
         "m_anntime",
         "publish_date",
         "report_period",
         "end_date",
         "report_date",
+        "m_timetag",
         "q_net_profit",
         "net_profit",
         "net_profit_incl_min_int_inc",
         "net_profit_excl_min_int_inc",
         "deduct_np",
         "net_profit_deducted",
+        "deducted_net_profit",
         "net_profit_after_ded_nr_lp",
         "net_profit_yoy",
         "net_profit_yoy_pct",
     ]
     frame, available = _read_quantdb_columns(files, wanted)
     status["available_columns"] = available
-    symbol_column = next(
-        (
-            column
-            for column in ("symbol", "ts_code", "wind_code", "code")
-            if column in frame
-        ),
-        None,
-    )
-    announce_column = next(
-        (
-            column
-            for column in (
-                "announce_ts",
-                "ann_date",
-                "announce_date",
-                "m_anntime",
-                "publish_date",
-            )
-            if column in frame
-        ),
-        None,
-    )
+    symbol_column = _find_column(frame, ("symbol", "ts_code", "wind_code", "code"))
+    announce_column = None
+    announce_values = pd.Series(pd.NaT, index=frame.index, dtype="datetime64[ns]")
+    for candidate in (
+        "announce_ts",
+        "actual_ann_dt",
+        "ann_date",
+        "announce_date",
+        "m_anntime",
+        "publish_date",
+    ):
+        actual = _find_column(frame, (candidate,))
+        if actual is None:
+            continue
+        parsed = _parse_quantdb_datetime(frame[actual])
+        if parsed.notna().any():
+            announce_column = actual
+            announce_values = parsed
+            break
     read_error = next(
         (
             item.removeprefix("__read_error__:")
@@ -525,10 +558,7 @@ def load_quantdb_financial_snapshots(
         status["reason"] = "income数据缺少股票代码或公告时间字段"
         return {}, status
     frame["_symbol"] = frame[symbol_column].map(normalize_symbol)
-    frame["_announce_ts"] = pd.to_datetime(
-        frame[announce_column].astype(str).str.replace(r"\.0$", "", regex=True),
-        errors="coerce",
-    )
+    frame["_announce_ts"] = announce_values
     cutoff = (
         pd.Timestamp(as_of_date) + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
     )
@@ -542,55 +572,67 @@ def load_quantdb_financial_snapshots(
             f"income中没有{pd.Timestamp(as_of_date).date()}前可见的财务记录"
         )
         return {}, status
-    report_column = next(
-        (
-            column
-            for column in ("report_period", "end_date", "report_date")
-            if column in frame
-        ),
-        None,
+    report_column = _find_column(
+        frame, ("report_period", "end_date", "report_date", "m_timetag")
     )
     frame["_report_date"] = (
-        pd.to_datetime(
-            frame[report_column].astype(str).str.replace(r"\.0$", "", regex=True),
-            errors="coerce",
-        )
+        _parse_quantdb_datetime(frame[report_column])
         if report_column
         else pd.NaT
     )
-    explicit_q_profit_column = "q_net_profit" if "q_net_profit" in frame else None
-    cumulative_profit_column = next(
-        (
-            column
-            for column in (
-                "net_profit_excl_min_int_inc",
-                "net_profit_incl_min_int_inc",
-                "net_profit",
-            )
-            if column in frame
-        ),
-        None,
+    explicit_q_profit_column = _find_column(
+        frame, ("q_net_profit", "net_profit_excl_min_int_inc")
     )
-    deduct_column = next(
-        (
-            column
-            for column in (
-                "deduct_np",
-                "net_profit_deducted",
-                "net_profit_after_ded_nr_lp",
-            )
-            if column in frame
-        ),
-        None,
+    cumulative_profit_column = _find_column(
+        frame, ("net_profit_incl_min_int_inc", "net_profit")
     )
-    yoy_column = next(
+    deduct_column = _find_column(
+        frame,
         (
-            column
-            for column in ("net_profit_yoy", "net_profit_yoy_pct")
-            if column in frame
+            "deduct_np",
+            "net_profit_deducted",
+            "deducted_net_profit",
+            "net_profit_after_ded_nr_lp",
         ),
-        None,
     )
+    yoy_column = _find_column(
+        frame, ("net_profit_yoy", "net_profit_yoy_pct")
+    )
+
+    def quarter_profit(history: pd.DataFrame, row: pd.Series) -> float | None:
+        if explicit_q_profit_column:
+            explicit = _finite(row.get(explicit_q_profit_column))
+            if explicit is not None:
+                return explicit
+        if not cumulative_profit_column:
+            return None
+        report_date = row.get("_report_date")
+        cumulative_profit = _finite(row.get(cumulative_profit_column))
+        if pd.isna(report_date) or cumulative_profit is None:
+            return None
+        report_date = pd.Timestamp(report_date)
+        quarter = int(report_date.month // 3)
+        if quarter == 1:
+            return cumulative_profit
+        if quarter not in (2, 3, 4):
+            return None
+        previous_quarter_end = pd.Timestamp(
+            year=report_date.year,
+            month=(quarter - 1) * 3,
+            day=1,
+        ) + pd.offsets.MonthEnd(0)
+        previous = history[
+            history["_report_date"].dt.normalize()
+            == previous_quarter_end.normalize()
+        ].tail(1)
+        if previous.empty:
+            return None
+        previous_profit = _finite(previous.iloc[-1].get(cumulative_profit_column))
+        return (
+            cumulative_profit - previous_profit
+            if previous_profit is not None
+            else None
+        )
     snapshots: dict[str, dict[str, Any]] = {}
     for symbol, history in frame.groupby("_symbol"):
         if history["_report_date"].notna().any():
@@ -598,35 +640,18 @@ def load_quantdb_financial_snapshots(
         else:
             history = history.sort_values("_announce_ts")
         row = history.iloc[-1]
-        q_profit = (
-            _finite(row.get(explicit_q_profit_column))
-            if explicit_q_profit_column
-            else None
-        )
-        if q_profit is None and cumulative_profit_column:
-            report_date = row.get("_report_date")
-            cumulative_profit = _finite(row.get(cumulative_profit_column))
-            if pd.notna(report_date) and cumulative_profit is not None:
-                report_date = pd.Timestamp(report_date)
-                quarter = int(report_date.month // 3)
-                if quarter == 1:
-                    q_profit = cumulative_profit
-                elif quarter in (2, 3, 4):
-                    previous_quarter_end = pd.Timestamp(
-                        year=report_date.year,
-                        month=(quarter - 1) * 3,
-                        day=1,
-                    ) + pd.offsets.MonthEnd(0)
-                    previous = history[
-                        history["_report_date"].dt.normalize()
-                        == previous_quarter_end.normalize()
-                    ].tail(1)
-                    if not previous.empty:
-                        previous_profit = _finite(
-                            previous.iloc[-1].get(cumulative_profit_column)
-                        )
-                        if previous_profit is not None:
-                            q_profit = cumulative_profit - previous_profit
+        q_profit = quarter_profit(history, row)
+        profit_yoy = _finite(row.get(yoy_column)) if yoy_column else None
+        report_date = row.get("_report_date")
+        if profit_yoy is None and q_profit is not None and pd.notna(report_date):
+            prior_date = pd.Timestamp(report_date) - pd.DateOffset(years=1)
+            prior = history[
+                history["_report_date"].dt.normalize() == prior_date.normalize()
+            ].tail(1)
+            if not prior.empty:
+                prior_profit = quarter_profit(history, prior.iloc[-1])
+                if prior_profit not in (None, 0.0):
+                    profit_yoy = (q_profit - prior_profit) / abs(prior_profit) * 100.0
         snapshots[symbol] = {
             "announce_ts": row["_announce_ts"].isoformat(),
             "report_date": (
@@ -636,7 +661,7 @@ def load_quantdb_financial_snapshots(
             ),
             "q_net_profit": q_profit,
             "deduct_np": _finite(row.get(deduct_column)) if deduct_column else None,
-            "net_profit_yoy": _finite(row.get(yoy_column)) if yoy_column else None,
+            "net_profit_yoy": profit_yoy,
         }
     status.update(
         {
@@ -649,6 +674,12 @@ def load_quantdb_financial_snapshots(
             "cumulative_profit_column": cumulative_profit_column,
             "deduct_column": deduct_column,
             "yoy_column": yoy_column,
+            "latest_announce_date": str(frame["_announce_ts"].max().date()),
+            "latest_report_date": (
+                str(frame["_report_date"].max().date())
+                if frame["_report_date"].notna().any()
+                else None
+            ),
         }
     )
     return snapshots, status
@@ -915,13 +946,38 @@ def _is_tech_industry(industry_name: str, config: dict[str, Any]) -> bool:
 
 
 def _financial_audit(
-    snapshot: dict[str, Any] | None, config: dict[str, Any]
+    snapshot: dict[str, Any] | None,
+    config: dict[str, Any],
+    as_of_date: Any,
 ) -> tuple[str, list[str], list[str]]:
     audit = config["audit"]
     if not snapshot:
         return "unavailable", [], ["缺少Point-in-Time财务快照"]
     veto: list[str] = []
     warnings: list[str] = []
+    cutoff = pd.Timestamp(as_of_date).normalize()
+    announce_ts = pd.to_datetime(snapshot.get("announce_ts"), errors="coerce")
+    report_date = pd.to_datetime(snapshot.get("report_date"), errors="coerce")
+    if pd.isna(announce_ts):
+        warnings.append("财务快照缺少有效公告时间")
+    elif pd.Timestamp(announce_ts).normalize() > cutoff:
+        warnings.append("财务快照公告时间晚于荐股日，存在未来数据")
+    if pd.isna(report_date):
+        warnings.append("财务快照缺少有效报告期")
+    elif audit.get("require_latest_financial_report", True):
+        if cutoff.month >= 11:
+            expected_report = pd.Timestamp(cutoff.year, 9, 30)
+        elif cutoff.month >= 9:
+            expected_report = pd.Timestamp(cutoff.year, 6, 30)
+        elif cutoff.month >= 5:
+            expected_report = pd.Timestamp(cutoff.year, 3, 31)
+        else:
+            expected_report = pd.Timestamp(cutoff.year - 1, 9, 30)
+        if pd.Timestamp(report_date).normalize() < expected_report:
+            warnings.append(
+                f"财务报告期{pd.Timestamp(report_date).date()}早于应有"
+                f"{expected_report.date()}，信息未更新"
+            )
     q_profit = _finite(snapshot.get("q_net_profit"))
     deduct_np = _finite(snapshot.get("deduct_np"))
     profit_yoy = _finite(snapshot.get("net_profit_yoy"))
@@ -1160,7 +1216,7 @@ def _audit_candidate(
                 )
 
     financial_status, financial_veto, financial_warnings = _financial_audit(
-        financial_snapshot, config
+        financial_snapshot, config, row["trade_date"]
     )
     veto.extend(financial_veto)
     if financial_status == "unavailable":

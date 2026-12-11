@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from scripts.analysis.concept_rotation_report import (
     build_feishu_payload,
     build_leading_control_picks,
     build_stock_recommendations,
     classify_quadrant,
+    load_index_inputs,
     load_preflight_status,
     load_sw_industry_universe,
     normalize_symbol,
@@ -133,7 +136,9 @@ def test_load_preflight_status_requires_matching_passed_date(
 ) -> None:
     status_path = tmp_path / "preflight.json"
     status_path.write_text(
-        '{"passed":true,"final_audit":{"latest_date":"2026-07-29"}}',
+        '{"passed":true,"completed_at":"'
+        + datetime.now().astimezone().isoformat()
+        + '","final_audit":{"latest_date":"2026-07-29"}}',
         encoding="utf-8",
     )
     monkeypatch.setenv("CONCEPT_REPORT_PREFLIGHT_STATUS_FILE", str(status_path))
@@ -142,6 +147,90 @@ def test_load_preflight_status_requires_matching_passed_date(
 
     assert status is not None
     assert status["passed"] is True
+
+
+def test_load_preflight_status_rejects_missing_or_stale_status(
+    tmp_path: Path, monkeypatch
+) -> None:
+    status_path = tmp_path / "preflight.json"
+    monkeypatch.setenv("CONCEPT_REPORT_PREFLIGHT_STATUS_FILE", str(status_path))
+
+    with pytest.raises(RuntimeError, match="does not exist"):
+        load_preflight_status("2026-07-29")
+
+    status_path.write_text(
+        '{"passed":true,"completed_at":"2026-07-29T20:00:00+08:00",'
+        '"final_audit":{"latest_date":"2026-07-29"}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="stale"):
+        load_preflight_status("2026-07-29")
+
+
+def test_load_index_inputs_refreshes_codes_when_local_history_is_stale(
+    monkeypatch,
+) -> None:
+    from scripts.analysis import concept_rotation_report as report_module
+    from scripts.analysis.livermore_v31 import load_strategy_config
+
+    config = load_strategy_config()
+    tech_code = config["market_gate"]["tech_index_code"]
+    benchmark_codes = set(config["benchmarks"].values())
+    stale_date = pd.Timestamp("2026-12-10")
+    current_date = pd.Timestamp("2026-12-11")
+    stale_tech = pd.DataFrame(
+        {"trade_date": [stale_date], "close": [1000.0], "pct_change": [0.0]}
+    )
+    stale_benchmarks = pd.DataFrame(
+        [
+            {
+                "benchmark_code": code,
+                "trade_date": stale_date,
+                "close": 1000.0,
+                "pct_change": 0.0,
+            }
+            for code in benchmark_codes
+        ]
+    )
+    fresh_bundle = pd.DataFrame(
+        [
+            {
+                "benchmark_code": code,
+                "trade_date": current_date,
+                "close": 1010.0,
+            }
+            for code in benchmark_codes | {tech_code}
+        ]
+    )
+    monkeypatch.setattr(
+        report_module,
+        "load_quantdb_index_history",
+        lambda _config: (stale_tech, {"source": "quantdb", "status": "ok"}),
+    )
+    monkeypatch.setattr(
+        report_module,
+        "load_quantdb_benchmark_history",
+        lambda _config: (
+            stale_benchmarks,
+            {"source": "quantdb", "status": "ok"},
+        ),
+    )
+    monkeypatch.setattr(
+        report_module,
+        "load_baostock_index_bundle",
+        lambda _config, _date: (
+            fresh_bundle,
+            {"source": "baostock", "status": "ok"},
+        ),
+    )
+
+    tech, benchmarks, status = load_index_inputs(config, current_date)
+
+    assert status["status"] == "ok"
+    assert status["stale_codes"] == []
+    assert set(status["latest_dates"]) == benchmark_codes | {tech_code}
+    assert tech["trade_date"].max() == current_date
+    assert set(benchmarks["benchmark_code"]) == benchmark_codes
 
 
 def test_classify_quadrant() -> None:

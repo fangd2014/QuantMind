@@ -13,6 +13,7 @@ from scripts.analysis.livermore_v31 import (
     compute_volume_profile_overhang,
     evaluate_tech_gate,
     load_quantdb_financial_snapshots,
+    load_quantdb_index_history,
     load_strategy_config,
 )
 
@@ -85,6 +86,8 @@ def _tech_index(open_gate: bool = True) -> pd.DataFrame:
 def _financials(symbols: list[str]) -> dict[str, dict[str, float]]:
     return {
         symbol: {
+            "announce_ts": "2025-10-30T00:00:00",
+            "report_date": "2025-09-30",
             "q_net_profit": 100.0,
             "deduct_np": 80.0,
             "net_profit_yoy": 15.0,
@@ -209,6 +212,80 @@ def test_financial_loader_prefers_latest_report_period_over_late_old_revision(
     assert status["status"] == "ok"
     assert snapshots["SH600001"]["report_date"] == "2026-06-30"
     assert snapshots["SH600001"]["q_net_profit"] == -20.0
+
+
+def test_quantdb_index_uses_timestamp_before_numeric_partition_date(
+    tmp_path: Path,
+) -> None:
+    config = load_strategy_config()
+    directory = tmp_path / "1_kline_data" / "index_daily"
+    directory.mkdir(parents=True)
+    (directory / "part.parquet").touch()
+    frame = pd.DataFrame(
+        {
+            "symbol": ["000688.SH", "000688.SH"],
+            "time": pd.to_datetime(["2026-12-10", "2026-12-11"]),
+            "dt": [20261210, 20261211],
+            "close": [1000.0, 1010.0],
+        }
+    )
+
+    with patch(
+        "scripts.analysis.livermore_v31._read_quantdb_columns",
+        return_value=(frame, list(frame.columns)),
+    ):
+        history, status = load_quantdb_index_history(config, data_root=tmp_path)
+
+    assert status["status"] == "ok"
+    assert status["latest_date"] == "2026-12-11"
+    assert history["trade_date"].min().year == 2026
+
+
+def test_financial_loader_accepts_quantdb_vendor_schema(tmp_path: Path) -> None:
+    config = load_strategy_config()
+    directory = tmp_path / "3_financial_data" / "income"
+    directory.mkdir(parents=True)
+    (directory / "000001.SZ.parquet").touch()
+    frame = pd.DataFrame(
+        [
+            {
+                "Symbol": "000001.SZ",
+                "m_timetag": "20250630",
+                "m_anntime": "20250815",
+                "actual_ann_dt": None,
+                "net_profit_incl_min_int_inc": 10.0,
+                "net_profit_excl_min_int_inc": 4.0,
+                "deducted_net_profit": 3.0,
+            },
+            {
+                "Symbol": "000001.SZ",
+                "m_timetag": "20260630",
+                "m_anntime": "20260815",
+                "actual_ann_dt": None,
+                "net_profit_incl_min_int_inc": 12.0,
+                "net_profit_excl_min_int_inc": 6.0,
+                "deducted_net_profit": 5.0,
+            },
+        ]
+    )
+
+    with patch(
+        "scripts.analysis.livermore_v31._read_quantdb_columns",
+        return_value=(frame, list(frame.columns)),
+    ):
+        snapshots, status = load_quantdb_financial_snapshots(
+            config,
+            as_of_date="2026-12-11",
+            data_root=tmp_path,
+        )
+
+    assert status["status"] == "ok"
+    assert status["announce_column"] == "m_anntime"
+    assert status["report_column"] == "m_timetag"
+    assert snapshots["SZ000001"]["report_date"] == "2026-06-30"
+    assert snapshots["SZ000001"]["q_net_profit"] == 6.0
+    assert snapshots["SZ000001"]["deduct_np"] == 5.0
+    assert snapshots["SZ000001"]["net_profit_yoy"] == pytest.approx(50.0)
 
 
 def test_volume_profile_reports_nearby_overhang() -> None:

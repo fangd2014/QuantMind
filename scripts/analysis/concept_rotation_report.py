@@ -416,6 +416,7 @@ def load_index_inputs(
     config: dict[str, Any], as_of_date: Any
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     """Resolve index inputs through local, Baostock, Tencent and Tushare."""
+    cutoff = pd.Timestamp(as_of_date).normalize()
     tech_code = str(config["market_gate"]["tech_index_code"])
     benchmark_codes = {str(value) for value in config["benchmarks"].values()}
     required_codes = benchmark_codes | {tech_code}
@@ -434,18 +435,36 @@ def load_index_inputs(
         if local_frames
         else pd.DataFrame(columns=["benchmark_code", "trade_date", "close"])
     )
-    if not bundle.empty:
-        bundle = bundle.drop_duplicates(
+    def sanitize(frame: pd.DataFrame) -> pd.DataFrame:
+        if frame.empty:
+            return frame
+        clean = frame.copy()
+        clean["trade_date"] = pd.to_datetime(
+            clean["trade_date"], errors="coerce"
+        ).dt.tz_localize(None)
+        clean["close"] = pd.to_numeric(clean["close"], errors="coerce")
+        clean = clean[
+            clean["benchmark_code"].notna()
+            & clean["trade_date"].notna()
+            & clean["close"].notna()
+            & (clean["trade_date"].dt.normalize() <= cutoff)
+        ]
+        return clean.drop_duplicates(
             subset=["benchmark_code", "trade_date"], keep="last"
         )
 
+    bundle = sanitize(bundle)
+
     def missing_codes() -> set[str]:
-        found = (
-            set(bundle["benchmark_code"].dropna().astype(str))
-            if not bundle.empty
-            else set()
-        )
-        return required_codes - found
+        if bundle.empty:
+            return set(required_codes)
+        latest_by_code = bundle.groupby("benchmark_code")["trade_date"].max()
+        current = {
+            str(code)
+            for code, latest in latest_by_code.items()
+            if pd.Timestamp(latest).normalize() == cutoff
+        }
+        return required_codes - current
 
     for loader in (load_baostock_index_bundle, load_tencent_index_bundle):
         if not missing_codes():
@@ -455,9 +474,7 @@ def load_index_inputs(
         if fallback.empty:
             continue
         bundle = pd.concat([fallback, bundle], ignore_index=True, sort=False)
-        bundle = bundle.drop_duplicates(
-            subset=["benchmark_code", "trade_date"], keep="last"
-        )
+        bundle = sanitize(bundle)
 
     unresolved = missing_codes()
     if tech_code in unresolved:
@@ -466,22 +483,16 @@ def load_index_inputs(
         if not fallback.empty:
             fallback = fallback.assign(benchmark_code=tech_code)
             bundle = pd.concat([fallback, bundle], ignore_index=True, sort=False)
-            bundle = bundle.drop_duplicates(
-                subset=["benchmark_code", "trade_date"], keep="last"
-            )
+            bundle = sanitize(bundle)
     if benchmark_codes & missing_codes():
         fallback, fallback_status = load_tushare_benchmark_history(config, as_of_date)
         attempts.append(fallback_status)
         if not fallback.empty:
             bundle = pd.concat([fallback, bundle], ignore_index=True, sort=False)
-            bundle = bundle.drop_duplicates(
-                subset=["benchmark_code", "trade_date"], keep="last"
-            )
+            bundle = sanitize(bundle)
 
     if not bundle.empty:
-        bundle["trade_date"] = pd.to_datetime(bundle["trade_date"], errors="coerce")
-        bundle["close"] = pd.to_numeric(bundle["close"], errors="coerce")
-        bundle = bundle.dropna(subset=["benchmark_code", "trade_date", "close"])
+        bundle = sanitize(bundle)
         bundle = bundle.sort_values(["benchmark_code", "trade_date"])
         bundle["pct_change"] = bundle.groupby("benchmark_code")["close"].pct_change(
             fill_method=None
@@ -493,10 +504,22 @@ def load_index_inputs(
         ["benchmark_code", "trade_date", "close", "pct_change"]
     ].copy()
     remaining = sorted(missing_codes())
+    latest_dates = (
+        {
+            str(code): str(pd.Timestamp(latest).date())
+            for code, latest in bundle.groupby("benchmark_code")["trade_date"].max().items()
+        }
+        if not bundle.empty
+        else {}
+    )
+    stale_codes = sorted(code for code in remaining if code in latest_dates)
     status = {
         "status": "ok" if not remaining else "partial",
         "source_priority": ["quantdb", "baostock", "tencent", "tushare"],
         "missing_codes": remaining,
+        "stale_codes": stale_codes,
+        "as_of_date": str(cutoff.date()),
+        "latest_dates": latest_dates,
         "attempts": attempts,
         "return_basis": "close.pct_change",
     }
@@ -2863,12 +2886,12 @@ def write_outputs(
     return pdf_path, latest_pdf_path, html_path, latest_html_path
 
 
-def load_preflight_status(report_date: str) -> dict[str, Any] | None:
+def load_preflight_status(report_date: str) -> dict[str, Any]:
     path = Path(
         os.getenv("CONCEPT_REPORT_PREFLIGHT_STATUS_FILE", DEFAULT_PREFLIGHT_STATUS_FILE)
     )
     if not path.exists():
-        return None
+        raise RuntimeError(f"Data preflight status does not exist: {path}")
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -2879,6 +2902,19 @@ def load_preflight_status(report_date: str) -> dict[str, Any] | None:
         raise RuntimeError(
             "Data preflight status is missing, failed, or does not match report date"
         )
+    completed_at = pd.to_datetime(payload.get("completed_at"), errors="coerce", utc=True)
+    if pd.isna(completed_at):
+        raise RuntimeError("Data preflight status has no valid completed_at timestamp")
+    age_minutes = (pd.Timestamp.now(tz="UTC") - completed_at).total_seconds() / 60.0
+    max_age_minutes = float(
+        os.getenv("CONCEPT_REPORT_PREFLIGHT_MAX_AGE_MINUTES", "180")
+    )
+    if age_minutes < -5 or age_minutes > max_age_minutes:
+        raise RuntimeError(
+            f"Data preflight status is stale: age={age_minutes:.1f} minutes, "
+            f"limit={max_age_minutes:.1f} minutes"
+        )
+    payload["age_minutes"] = round(age_minutes, 2)
     return payload
 
 
@@ -2896,6 +2932,7 @@ def main() -> int:
         int(strategy_config["selection"]["history_calendar_days"])
     )
     latest_stock_date = pd.to_datetime(stock["trade_date"], errors="coerce").max()
+    preflight_status = load_preflight_status(str(latest_stock_date.date()))
     LOGGER.info("Loading local QuantDB financial and tech-gate inputs")
     financial_snapshots, financial_status = load_quantdb_financial_snapshots(
         strategy_config, as_of_date=latest_stock_date
@@ -2924,9 +2961,7 @@ def main() -> int:
             "financial": financial_status,
         },
     )
-    report["data_preflight"] = load_preflight_status(
-        str(report["market"]["latest_date"])
-    )
+    report["data_preflight"] = preflight_status
     pdf_path, _latest_pdf_path, html_path, _latest_html_path = write_outputs(
         report, boards, output_dir
     )

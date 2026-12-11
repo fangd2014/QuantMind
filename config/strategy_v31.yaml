@@ -57,6 +57,7 @@ selection:
 
 audit:
   require_financial_data_for_buy: true
+  require_latest_financial_report: true
   financial_data_dir: "3_financial_data/income"
   forbid_q_single_loss: true
   forbid_deduct_np_loss: true
