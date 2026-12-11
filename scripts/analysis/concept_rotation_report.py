@@ -11,6 +11,8 @@ optionally sends both report URLs through a Feishu custom webhook.
 from __future__ import annotations
 
 import argparse
+import asyncio
+import copy
 import gzip
 import json
 import logging
@@ -32,6 +34,16 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import psycopg2
+
+from scripts.analysis.livermore_v31 import (
+    DEFAULT_CONFIG_PATH as DEFAULT_LIVERMORE_CONFIG_PATH,
+    build_livermore_recommendations,
+    load_baostock_index_bundle,
+    load_quantdb_benchmark_history,
+    load_quantdb_financial_snapshots,
+    load_quantdb_index_history,
+    load_strategy_config,
+)
 
 
 LOGGER = logging.getLogger("sw_industry_rotation_report")
@@ -96,6 +108,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-watch", type=int, default=10)
     parser.add_argument("--max-control-picks", type=int, default=10)
     parser.add_argument("--member-cache-days", type=float, default=7.0)
+    parser.add_argument(
+        "--strategy-config",
+        default=os.getenv("LIVERMORE_V31_CONFIG", str(DEFAULT_LIVERMORE_CONFIG_PATH)),
+    )
     return parser.parse_args()
 
 
@@ -192,6 +208,299 @@ def query_tushare(
     raise RuntimeError(
         f"{api_name} request failed after {retries} attempts: {last_error}"
     )
+
+
+def load_tushare_tech_index_history(
+    config: dict[str, Any], as_of_date: Any
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Fallback for the local QuantDB index gate using the existing token."""
+    internal_code = str(config["market_gate"]["tech_index_code"])
+    if not re.fullmatch(r"(?:SH|SZ)\d{6}", internal_code):
+        return pd.DataFrame(), {
+            "source": "tushare/index_daily",
+            "status": "unavailable",
+            "reason": f"非法科创50代码：{internal_code}",
+        }
+    tushare_code = f"{internal_code[2:]}.{internal_code[:2]}"
+    end = pd.Timestamp(as_of_date)
+    start = end - pd.Timedelta(days=90)
+    try:
+        rows = query_tushare(
+            "index_daily",
+            {
+                "ts_code": tushare_code,
+                "start_date": start.strftime("%Y%m%d"),
+                "end_date": end.strftime("%Y%m%d"),
+            },
+            ("ts_code", "trade_date", "close", "pct_chg"),
+        )
+    except Exception as exc:
+        return pd.DataFrame(), {
+            "source": "tushare/index_daily",
+            "status": "unavailable",
+            "reason": str(exc),
+        }
+    frame = pd.DataFrame(rows)
+    if frame.empty:
+        return frame, {
+            "source": "tushare/index_daily",
+            "status": "unavailable",
+            "reason": f"Tushare未返回{tushare_code}",
+        }
+    result = pd.DataFrame(
+        {
+            "trade_date": pd.to_datetime(frame["trade_date"], errors="coerce"),
+            "close": pd.to_numeric(frame["close"], errors="coerce"),
+            "pct_change": pd.to_numeric(frame["pct_chg"], errors="coerce") / 100.0,
+        }
+    ).dropna(subset=["trade_date", "close"])
+    result = result.sort_values("trade_date")
+    return result, {
+        "source": "tushare/index_daily",
+        "status": "ok",
+        "row_count": len(result),
+        "latest_date": str(result["trade_date"].max().date()),
+    }
+
+
+def load_tushare_benchmark_history(
+    config: dict[str, Any], as_of_date: Any
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Load exchange benchmarks used by the 3/10-day abnormal-return rules."""
+    frames: list[pd.DataFrame] = []
+    errors: dict[str, str] = {}
+    end = pd.Timestamp(as_of_date)
+    start = end - pd.Timedelta(days=120)
+    for internal_code in sorted({str(code) for code in config["benchmarks"].values()}):
+        if not re.fullmatch(r"(?:SH|SZ)\d{6}", internal_code):
+            errors[internal_code] = "非法指数代码"
+            continue
+        tushare_code = f"{internal_code[2:]}.{internal_code[:2]}"
+        try:
+            rows = query_tushare(
+                "index_daily",
+                {
+                    "ts_code": tushare_code,
+                    "start_date": start.strftime("%Y%m%d"),
+                    "end_date": end.strftime("%Y%m%d"),
+                },
+                ("ts_code", "trade_date", "close", "pct_chg"),
+            )
+        except Exception as exc:
+            errors[internal_code] = str(exc)
+            continue
+        frame = pd.DataFrame(rows)
+        if frame.empty:
+            errors[internal_code] = "未返回数据"
+            continue
+        frames.append(
+            pd.DataFrame(
+                {
+                    "benchmark_code": internal_code,
+                    "trade_date": pd.to_datetime(frame["trade_date"], errors="coerce"),
+                    "close": pd.to_numeric(frame["close"], errors="coerce"),
+                    "pct_change": pd.to_numeric(frame["pct_chg"], errors="coerce")
+                    / 100.0,
+                }
+            ).dropna(subset=["trade_date", "close"])
+        )
+    result = (
+        pd.concat(frames, ignore_index=True)
+        if frames
+        else pd.DataFrame(
+            columns=["benchmark_code", "trade_date", "close", "pct_change"]
+        )
+    )
+    required = {str(code) for code in config["benchmarks"].values()}
+    found = set(result["benchmark_code"].astype(str)) if not result.empty else set()
+    missing = sorted(required - found)
+    return result.sort_values(["benchmark_code", "trade_date"]), {
+        "source": "tushare/index_daily",
+        "status": "ok" if not missing else ("partial" if found else "unavailable"),
+        "row_count": len(result),
+        "found_codes": sorted(found),
+        "missing_codes": missing,
+        "errors": errors,
+    }
+
+
+def load_tencent_index_bundle(
+    config: dict[str, Any], as_of_date: Any
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Reuse the stream service's Tencent collector for index daily bars."""
+    required_codes = {
+        str(config["market_gate"]["tech_index_code"]),
+        *(str(value) for value in config["benchmarks"].values()),
+    }
+    status: dict[str, Any] = {
+        "source": "tencent/fqkline",
+        "status": "unavailable",
+        "required_codes": sorted(required_codes),
+        "errors": {},
+    }
+    try:
+        from backend.services.stream.market_app.services.data_source import (
+            TencentDataSource,
+        )
+    except Exception as exc:
+        status["reason"] = f"腾讯采集器不可用：{exc}"
+        return pd.DataFrame(), status
+
+    async def fetch_all() -> list[tuple[str, list[dict[str, Any]]]]:
+        adapter = TencentDataSource()
+
+        async def fetch_one(code: str) -> tuple[str, list[dict[str, Any]]]:
+            rows = await adapter.fetch_kline(code.lower(), "1d", limit=160)
+            return code, rows
+
+        return await asyncio.gather(
+            *(fetch_one(code) for code in sorted(required_codes))
+        )
+
+    try:
+        fetched = asyncio.run(fetch_all())
+    except Exception as exc:
+        status["reason"] = f"腾讯指数日线请求失败：{exc}"
+        return pd.DataFrame(), status
+
+    cutoff = pd.Timestamp(as_of_date).normalize()
+    frames: list[pd.DataFrame] = []
+    for code, rows in fetched:
+        if not rows:
+            status["errors"][code] = "未返回数据"
+            continue
+        frame = pd.DataFrame(rows)
+        frame["benchmark_code"] = code
+        frame["trade_date"] = pd.to_datetime(
+            frame["timestamp"], errors="coerce"
+        ).dt.tz_localize(None)
+        frame["close"] = pd.to_numeric(frame["close_price"], errors="coerce")
+        frame = frame[
+            frame["trade_date"].notna()
+            & frame["close"].notna()
+            & (frame["trade_date"].dt.normalize() <= cutoff)
+        ]
+        frames.append(frame[["benchmark_code", "trade_date", "close"]])
+    bundle = (
+        pd.concat(frames, ignore_index=True)
+        if frames
+        else pd.DataFrame(columns=["benchmark_code", "trade_date", "close"])
+    )
+    if not bundle.empty:
+        bundle = bundle.sort_values(["benchmark_code", "trade_date"])
+        bundle["pct_change"] = bundle.groupby("benchmark_code")["close"].pct_change(
+            fill_method=None
+        )
+    found_codes = (
+        set(bundle["benchmark_code"].astype(str)) if not bundle.empty else set()
+    )
+    missing_codes = sorted(required_codes - found_codes)
+    status.update(
+        {
+            "status": "ok"
+            if not missing_codes
+            else ("partial" if found_codes else "unavailable"),
+            "reason": None
+            if not missing_codes
+            else f"缺少指数：{','.join(missing_codes)}",
+            "found_codes": sorted(found_codes),
+            "missing_codes": missing_codes,
+            "row_count": len(bundle),
+            "return_basis": "close.pct_change",
+        }
+    )
+    return bundle, status
+
+
+def load_index_inputs(
+    config: dict[str, Any], as_of_date: Any
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    """Resolve index inputs through local, Baostock, Tencent and Tushare."""
+    tech_code = str(config["market_gate"]["tech_index_code"])
+    benchmark_codes = {str(value) for value in config["benchmarks"].values()}
+    required_codes = benchmark_codes | {tech_code}
+    attempts: list[dict[str, Any]] = []
+
+    local_tech, local_tech_status = load_quantdb_index_history(config)
+    if not local_tech.empty:
+        local_tech = local_tech.assign(benchmark_code=tech_code)
+    local_benchmarks, local_benchmark_status = load_quantdb_benchmark_history(config)
+    attempts.extend([local_tech_status, local_benchmark_status])
+    local_frames = [
+        frame for frame in (local_tech, local_benchmarks) if not frame.empty
+    ]
+    bundle = (
+        pd.concat(local_frames, ignore_index=True, sort=False)
+        if local_frames
+        else pd.DataFrame(columns=["benchmark_code", "trade_date", "close"])
+    )
+    if not bundle.empty:
+        bundle = bundle.drop_duplicates(
+            subset=["benchmark_code", "trade_date"], keep="last"
+        )
+
+    def missing_codes() -> set[str]:
+        found = (
+            set(bundle["benchmark_code"].dropna().astype(str))
+            if not bundle.empty
+            else set()
+        )
+        return required_codes - found
+
+    for loader in (load_baostock_index_bundle, load_tencent_index_bundle):
+        if not missing_codes():
+            break
+        fallback, fallback_status = loader(config, as_of_date)
+        attempts.append(fallback_status)
+        if fallback.empty:
+            continue
+        bundle = pd.concat([fallback, bundle], ignore_index=True, sort=False)
+        bundle = bundle.drop_duplicates(
+            subset=["benchmark_code", "trade_date"], keep="last"
+        )
+
+    unresolved = missing_codes()
+    if tech_code in unresolved:
+        fallback, fallback_status = load_tushare_tech_index_history(config, as_of_date)
+        attempts.append(fallback_status)
+        if not fallback.empty:
+            fallback = fallback.assign(benchmark_code=tech_code)
+            bundle = pd.concat([fallback, bundle], ignore_index=True, sort=False)
+            bundle = bundle.drop_duplicates(
+                subset=["benchmark_code", "trade_date"], keep="last"
+            )
+    if benchmark_codes & missing_codes():
+        fallback, fallback_status = load_tushare_benchmark_history(config, as_of_date)
+        attempts.append(fallback_status)
+        if not fallback.empty:
+            bundle = pd.concat([fallback, bundle], ignore_index=True, sort=False)
+            bundle = bundle.drop_duplicates(
+                subset=["benchmark_code", "trade_date"], keep="last"
+            )
+
+    if not bundle.empty:
+        bundle["trade_date"] = pd.to_datetime(bundle["trade_date"], errors="coerce")
+        bundle["close"] = pd.to_numeric(bundle["close"], errors="coerce")
+        bundle = bundle.dropna(subset=["benchmark_code", "trade_date", "close"])
+        bundle = bundle.sort_values(["benchmark_code", "trade_date"])
+        bundle["pct_change"] = bundle.groupby("benchmark_code")["close"].pct_change(
+            fill_method=None
+        )
+    tech = bundle[bundle["benchmark_code"] == tech_code][
+        ["trade_date", "close", "pct_change"]
+    ].copy()
+    benchmarks = bundle[bundle["benchmark_code"].isin(benchmark_codes)][
+        ["benchmark_code", "trade_date", "close", "pct_change"]
+    ].copy()
+    remaining = sorted(missing_codes())
+    status = {
+        "status": "ok" if not remaining else "partial",
+        "source_priority": ["quantdb", "baostock", "tencent", "tushare"],
+        "missing_codes": remaining,
+        "attempts": attempts,
+        "return_basis": "close.pct_change",
+    }
+    return tech, benchmarks, status
 
 
 TushareQuery = Callable[[str, dict[str, str], tuple[str, ...]], list[dict[str, Any]]]
@@ -321,7 +630,9 @@ def database_connection():
     )
 
 
-def load_stock_history() -> pd.DataFrame:
+def load_stock_history(history_calendar_days: int = 420) -> pd.DataFrame:
+    if history_calendar_days < 300:
+        raise ValueError("history_calendar_days must be at least 300 for MA200")
     sql = """
         SELECT
             trade_date, symbol, stock_name, is_st,
@@ -330,7 +641,7 @@ def load_stock_history() -> pd.DataFrame:
             limit_up_today, limit_down_today
         FROM stock_daily_latest
         WHERE trade_date >= (
-            SELECT MAX(trade_date) - INTERVAL '140 days'
+            SELECT MAX(trade_date) - (%s * INTERVAL '1 day')
             FROM stock_daily_latest
         )
         ORDER BY symbol, trade_date
@@ -338,7 +649,7 @@ def load_stock_history() -> pd.DataFrame:
     connection = database_connection()
     try:
         with connection.cursor() as cursor:
-            cursor.execute(sql)
+            cursor.execute(sql, (int(history_calendar_days),))
             columns = [item.name for item in cursor.description]
             rows = cursor.fetchall()
     finally:
@@ -1137,13 +1448,31 @@ def build_report(
     max_watch: int = 10,
     max_control_picks: int = 10,
     report_profile: dict[str, str] | None = None,
+    strategy_config: dict[str, Any] | None = None,
+    tech_index_history: pd.DataFrame | None = None,
+    benchmark_history: pd.DataFrame | None = None,
+    financial_snapshots: dict[str, dict[str, Any]] | None = None,
+    strategy_data_status: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], pd.DataFrame]:
     prepared = prepare_stock_history(stock)
     boards, member_sets, market = analyze_industries(prepared, industries, memberships)
     latest_date = prepared["trade_date"].max()
     latest = prepared[prepared["trade_date"] == latest_date].copy()
-    buys, watches = build_stock_recommendations(
-        boards, latest, member_sets, max_buy=max_buy, max_watch=max_watch
+    active_config = copy.deepcopy(strategy_config or load_strategy_config())
+    active_config["selection"]["max_final_picks"] = min(
+        int(active_config["selection"]["max_final_picks"]), int(max_buy), 5
+    )
+    active_config["selection"]["max_watch_picks"] = min(
+        int(active_config["selection"]["max_watch_picks"]), int(max_watch)
+    )
+    buys, watches, livermore = build_livermore_recommendations(
+        prepared,
+        boards,
+        member_sets,
+        config=active_config,
+        tech_index_history=tech_index_history,
+        benchmark_history=benchmark_history,
+        financial_snapshots=financial_snapshots,
     )
     control_picks = build_leading_control_picks(
         boards, latest, member_sets, limit=max_control_picks
@@ -1172,8 +1501,16 @@ def build_report(
     if market["regime"] in {"退潮", "过热", "数据滞后"}:
         for item in buys:
             item["unmet_conditions"] = f"市场环境为{market['regime']}，降级为观察"
+            item["audit_status"] = "unavailable"
+            unavailable = list(item.get("unavailable_reasons") or [])
+            unavailable.append(f"市场环境为{market['regime']}")
+            item["unavailable_reasons"] = list(dict.fromkeys(unavailable))
         watches = (buys + watches)[:max_watch]
         buys = []
+        livermore["selected_count"] = 0
+        constraints = list(livermore.get("constraint_unmet") or [])
+        constraints.append(f"市场环境为{market['regime']}，买入候选全部降级")
+        livermore["constraint_unmet"] = list(dict.fromkeys(constraints))
         for item in control_picks:
             item["action_label"] = "仅观察"
             item["risk_note"] = f"当前市场状态为{market['regime']}，不作为条件买入信号"
@@ -1270,6 +1607,8 @@ def build_report(
         "leading_control_picks": control_picks,
         "buy_candidates": buys,
         "watchlist": watches,
+        "stock_selection_strategy": livermore,
+        "strategy_data_status": strategy_data_status or {},
         "method": {
             "breadth_state": "收盘价高于MA20且近5日收益为正",
             "breadth_weight": (
@@ -1281,7 +1620,9 @@ def build_report(
                 "板块内5日收益Z分数>1、成交额放大、收盘位置>=70%、站上MA5"
             ),
             "candidate_policy": (
-                "仅输出次日条件触发候选；退潮或过热环境自动降级为观察"
+                "利弗莫尔v3.1三池确定性筛选；六均线、250日套牢带、"
+                "3/10日异动、科创50门禁和PIT财务任一关键审核不可用时降级观察；"
+                "退潮、过热或数据滞后时买入候选全部降级"
             ),
             "control_proxy": (
                 "主力控盘仅为量价代理：综合20日上涨/下跌成交额结构、趋势效率、"
@@ -1619,7 +1960,9 @@ def render_report_pdf(report: dict[str, Any], target: Path) -> None:
             Paragraph(f"领先区 / 改善区{board_kind}清单", heading_style),
         ]
     )
-    board_rows = [[board_label, "区域", "得分", "扩散度", "5日变化", "板块龙头", "确认"]]
+    board_rows = [
+        [board_label, "区域", "得分", "扩散度", "5日变化", "板块龙头", "确认"]
+    ]
     for item in report.get("focus_industries", []):
         board_rows.append(
             [
@@ -1638,20 +1981,50 @@ def render_report_pdf(report: dict[str, Any], target: Path) -> None:
                 board_rows,
                 [31 * mm, 19 * mm, 15 * mm, 21 * mm, 21 * mm, 36 * mm, 19 * mm],
             ),
-            Paragraph("次日条件买入候选", heading_style),
+            Paragraph("利弗莫尔 v3.1 次日条件买入候选", heading_style),
         ]
     )
     buy_rows = [
-        ["代码/名称", board_label, "5/20日", "量比/换手", "收盘位", "次日触发与失效"]
+        ["代码/名称", "三池/审核", "均线/压制", "异动", "执行价位", "触发与失效"]
     ]
     for item in report.get("buy_candidates", []):
+        moving = item.get("moving_averages") or {}
+        ma20 = moving.get("ma20")
+        ma60 = moving.get("ma60")
+        overhang = item.get("overhang_upside_pct")
+        ma_text = (
+            f"MA20 {float(ma20):.2f} / MA60 {float(ma60):.2f}\n"
+            f"上方空间 {float(overhang):.1f}%"
+            if item.get("pool")
+            and ma20 is not None
+            and ma60 is not None
+            and overhang is not None
+            else f"5/20日 {item['ret5']:.1%} / {item['ret20']:.1%}"
+        )
+        audit_text = (
+            f"{item.get('pool', '-')}\n{item.get('audit_status', 'pass')}"
+            if item.get("pool")
+            else item["industry_name"]
+        )
+        abnormal_text = (
+            f"3日 {item.get('abnormal_3d_pct', 0):+.1f}%\n"
+            f"10日 {item.get('abnormal_10d_pct', 0):+.1f}%"
+            if item.get("abnormal_3d_pct") is not None
+            else f"量比 {item['amount_ratio']:.2f}x"
+        )
+        execution_text = (
+            f"收 {item['close']:.2f} / 右侧 {item.get('right_side_add_price', 0):.2f}\n"
+            f"止损 {item.get('hard_stop_price', 0):.2f} / 止盈 {item.get('first_take_profit_price', 0):.2f}"
+            if item.get("pool")
+            else f"量比 {item['amount_ratio']:.2f}x / 换手 {item['turnover_rate']:.1f}%"
+        )
         buy_rows.append(
             [
                 f"{item['symbol']}\n{item['stock_name']}",
-                item["industry_name"],
-                f"{item['ret5']:.1%} / {item['ret20']:.1%}",
-                f"{item['amount_ratio']:.2f}x / {item['turnover_rate']:.1f}%",
-                f"{item['close_pos']:.0%}",
+                audit_text,
+                ma_text,
+                abnormal_text,
+                execution_text,
                 f"触发：{item['trigger']}\n失效：{item['invalidation']}",
             ]
         )
@@ -1661,21 +2034,24 @@ def render_report_pdf(report: dict[str, Any], target: Path) -> None:
         [
             table(
                 buy_rows,
-                [30 * mm, 24 * mm, 23 * mm, 29 * mm, 17 * mm, 50 * mm],
+                [28 * mm, 24 * mm, 29 * mm, 23 * mm, 34 * mm, 43 * mm],
             ),
-            Paragraph("观察池", heading_style),
+            Paragraph("审核降级 / 否决观察池", heading_style),
         ]
     )
-    watch_rows = [["代码/名称", board_label, "5日", "量比", "收盘位", "尚未满足"]]
+    watch_rows = [["代码/名称", board_label, "三池", "审核", "得分", "降级/否决原因"]]
     for item in report.get("watchlist", []):
+        reasons = list(item.get("veto_reasons") or []) + list(
+            item.get("unavailable_reasons") or []
+        )
         watch_rows.append(
             [
                 f"{item['symbol']}\n{item['stock_name']}",
                 item["industry_name"],
-                f"{item['ret5']:.1%}",
-                f"{item['amount_ratio']:.2f}x",
-                f"{item['close_pos']:.0%}",
-                item.get("unmet_conditions") or "等待次日确认",
+                item.get("pool") or "旧版观察",
+                item.get("audit_status") or "watch",
+                f"{float(item.get('stock_score') or 0):.1f}",
+                "；".join(reasons) or item.get("unmet_conditions") or "等待次日确认",
             ]
         )
     if len(watch_rows) == 1:
@@ -1684,7 +2060,7 @@ def render_report_pdf(report: dict[str, Any], target: Path) -> None:
         [
             table(
                 watch_rows,
-                [30 * mm, 25 * mm, 18 * mm, 18 * mm, 18 * mm, 62 * mm],
+                [30 * mm, 25 * mm, 28 * mm, 19 * mm, 15 * mm, 56 * mm],
             ),
             Spacer(1, 7),
             KeepTogether(
@@ -1992,6 +2368,65 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
     control_table_rows = "".join(control_rows) or (
         '<tr><td colspan="5" class="empty-row">领先区暂无同时满足控盘代理与阶段条件的股票</td></tr>'
     )
+
+    def selection_rows(items: list[dict[str, Any]], *, watch: bool) -> str:
+        rows: list[str] = []
+        for item in items:
+            symbol = escape(str(item.get("symbol") or "-"))
+            stock_name = escape(str(item.get("stock_name") or "未命名"))
+            industry_name = escape(str(item.get("industry_name") or "-"))
+            pool = escape(str(item.get("pool") or "旧版候选"))
+            status = escape(
+                str(item.get("audit_status") or ("watch" if watch else "pass"))
+            )
+            reasons = list(item.get("veto_reasons") or []) + list(
+                item.get("unavailable_reasons") or []
+            )
+            reason = escape(
+                "；".join(str(value) for value in reasons)
+                or str(item.get("unmet_conditions") or "审核通过")
+            )
+            xueqiu = escape(str(item.get("xueqiu_url") or "#"), quote=True)
+            overhang = item.get("overhang_upside_pct")
+            overhang_text = (
+                f"{float(overhang):.1f}%" if overhang is not None else "不可用"
+            )
+            abnormal3 = item.get("abnormal_3d_pct")
+            abnormal10 = item.get("abnormal_10d_pct")
+            abnormal_text = (
+                f"3日 {float(abnormal3):+.1f}% / 10日 {float(abnormal10):+.1f}%"
+                if abnormal3 is not None and abnormal10 is not None
+                else "异动数据不可用"
+            )
+            price_text = (
+                f"收盘 {number(item, 'close'):.2f} · 右侧 "
+                f"{number(item, 'right_side_add_price'):.2f} · 止损 "
+                f"{number(item, 'hard_stop_price'):.2f} · 止盈 "
+                f"{number(item, 'first_take_profit_price'):.2f}"
+            )
+            rows.append(
+                "<tr>"
+                f'<td><a href="{xueqiu}" target="_blank" rel="noopener noreferrer"><strong>{stock_name}</strong></a><small>{symbol}</small></td>'
+                f"<td>{industry_name}<small>{pool}</small></td>"
+                f'<td><span class="quadrant-tag">{status}</span><small>{reason}</small></td>'
+                f'<td class="numeric">{number(item, "stock_score"):.1f}</td>'
+                f"<td>{overhang_text}<small>{abnormal_text}</small></td>"
+                f"<td>{price_text}<small>{escape(str(item.get('trigger') or '-'))}</small></td>"
+                "</tr>"
+            )
+        return "".join(rows)
+
+    buy_table_rows = selection_rows(report.get("buy_candidates", []), watch=False)
+    if not buy_table_rows:
+        buy_table_rows = '<tr><td colspan="6" class="empty-row">关键门禁或一票否决后无合格买入候选</td></tr>'
+    watch_table_rows = selection_rows(report.get("watchlist", []), watch=True)
+    if not watch_table_rows:
+        watch_table_rows = (
+            '<tr><td colspan="6" class="empty-row">暂无审核降级或否决标的</td></tr>'
+        )
+    selection_meta = report.get("stock_selection_strategy") or {}
+    constraints = "；".join(selection_meta.get("constraint_unmet") or [])
+    constraint_note = escape(constraints or "数量、行业集中度与20cm约束均满足")
     html_document = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -2105,6 +2540,26 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
       <div id="detail-eligible" class="badge">未进入严格候选</div>
     </aside>
   </div>
+  <section class="panel table-panel" aria-labelledby="livermore-buy-title">
+    <h2 id="livermore-buy-title">利弗莫尔 v3.1 次日条件买入候选</h2>
+    <p class="control-note">确定性内核：三池45/15/40、六均线、250日套牢带、3/10日复利异动、科创50门禁与PIT财务审核。约束状态：{constraint_note}</p>
+    <div class="table-responsive">
+      <table id="livermore-buy-picks">
+        <thead><tr><th>股票</th><th>{board_label} / 三池</th><th>审核</th><th class="numeric">得分</th><th>压制 / 异动</th><th>执行价位 / 条件</th></tr></thead>
+        <tbody>{buy_table_rows}</tbody>
+      </table>
+    </div>
+  </section>
+  <section class="panel table-panel" aria-labelledby="livermore-watch-title">
+    <h2 id="livermore-watch-title">审核降级 / 否决观察池</h2>
+    <p>关键数据缺失、科创50门禁冻结或触发一票否决的标的不会进入买入列表。</p>
+    <div class="table-responsive">
+      <table id="livermore-watch-picks">
+        <thead><tr><th>股票</th><th>{board_label} / 三池</th><th>审核</th><th class="numeric">得分</th><th>压制 / 异动</th><th>执行参考 / 条件</th></tr></thead>
+        <tbody>{watch_table_rows}</tbody>
+      </table>
+    </div>
+  </section>
   <section class="panel table-panel" aria-labelledby="control-picks-title">
     <h2 id="control-picks-title">领先区控盘阶段关注（最多10只）</h2>
     <p class="control-note">“主力控盘/意图”是基于EMA12/36、5日OBV方向代理、量能、区间位置和20日成交额结构的公开日线代理，不代表真实机构订单或持仓；高位放量滞涨/负向OBV按派发风险剔除，市场退潮、过热或数据滞后时自动降级为仅观察。</p>
@@ -2229,6 +2684,41 @@ def build_feishu_payload(
         )
         or "无"
     )
+    strategy = report.get("stock_selection_strategy") or {}
+    strategy_constraints = strategy.get("constraint_unmet") or []
+    strategy_status_text = (
+        "利弗莫尔v3.1约束：" + "；".join(str(item) for item in strategy_constraints)
+        if strategy_constraints
+        else "利弗莫尔v3.1约束：通过（最多5只、行业上限、20cm约束）"
+    )
+    selection_content: list[list[dict[str, str]]] = [
+        [{"tag": "text", "text": strategy_status_text}]
+    ]
+    for index, item in enumerate(report.get("buy_candidates", []), 1):
+        selection_content.append(
+            [
+                {
+                    "tag": "text",
+                    "text": (
+                        f"{index}. {item['symbol']} {item['stock_name']} "
+                        f"[{item.get('industry_name', '-')}｜{item.get('pool', '-')}｜"
+                        f"得分{float(item.get('stock_score') or 0):.1f}]\n"
+                        f"参考收盘{float(item.get('close') or 0):.2f}，右侧价"
+                        f"{float(item.get('right_side_add_price') or 0):.2f}，硬止损"
+                        f"{float(item.get('hard_stop_price') or 0):.2f}，第一止盈"
+                        f"{float(item.get('first_take_profit_price') or 0):.2f}\n"
+                        f"上方空间{float(item.get('overhang_upside_pct') or 0):.1f}%，"
+                        f"3日/10日偏离{float(item.get('abnormal_3d_pct') or 0):+.1f}%/"
+                        f"{float(item.get('abnormal_10d_pct') or 0):+.1f}%"
+                    ),
+                },
+                {
+                    "tag": "a",
+                    "text": "雪球行情",
+                    "href": str(item.get("xueqiu_url") or ""),
+                },
+            ]
+        )
     control_picks = report.get("leading_control_picks", [])[:10]
     control_content: list[list[dict[str, str]]] = [
         [
@@ -2272,6 +2762,7 @@ def build_feishu_payload(
         ],
         *([[{"tag": "text", "text": preflight_text}]] if preflight else []),
         [{"tag": "text", "text": f"强势{profile['board_label']}：{top}"}],
+        *selection_content,
         *control_content,
         [{"tag": "text", "text": f"次日条件候选：{buys}"}],
         [{"tag": "text", "text": f"观察池：{watches}"}],
@@ -2296,8 +2787,7 @@ def build_feishu_payload(
             "post": {
                 "zh_cn": {
                     "title": (
-                        f"QuantMind {profile['report_title']} "
-                        f"{market['latest_date']}"
+                        f"QuantMind {profile['report_title']} {market['latest_date']}"
                     ),
                     "content": content,
                 }
@@ -2400,8 +2890,19 @@ def main() -> int:
     )
     cache_dir = Path(args.cache_dir)
     output_dir = Path(args.output_dir)
+    strategy_config = load_strategy_config(args.strategy_config)
     LOGGER.info("Loading local stock history")
-    stock = load_stock_history()
+    stock = load_stock_history(
+        int(strategy_config["selection"]["history_calendar_days"])
+    )
+    latest_stock_date = pd.to_datetime(stock["trade_date"], errors="coerce").max()
+    LOGGER.info("Loading local QuantDB financial and tech-gate inputs")
+    financial_snapshots, financial_status = load_quantdb_financial_snapshots(
+        strategy_config, as_of_date=latest_stock_date
+    )
+    tech_index_history, benchmark_history, index_status = load_index_inputs(
+        strategy_config, latest_stock_date
+    )
     LOGGER.info("Loading SW2021 level-one industries and membership")
     industries, memberships = load_sw_industry_universe(
         cache_dir, cache_days=args.member_cache_days
@@ -2414,6 +2915,14 @@ def main() -> int:
         max_buy=args.max_buy,
         max_watch=args.max_watch,
         max_control_picks=args.max_control_picks,
+        strategy_config=strategy_config,
+        tech_index_history=tech_index_history,
+        benchmark_history=benchmark_history,
+        financial_snapshots=financial_snapshots,
+        strategy_data_status={
+            "indices": index_status,
+            "financial": financial_status,
+        },
     )
     report["data_preflight"] = load_preflight_status(
         str(report["market"]["latest_date"])

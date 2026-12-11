@@ -21,17 +21,24 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import requests
 
 from scripts.analysis.concept_rotation_report import (
+    DEFAULT_LIVERMORE_CONFIG_PATH,
     TushareQuery,
     build_feishu_payload,
     build_report,
+    load_index_inputs,
     load_preflight_status,
     load_stock_history,
     query_tushare,
     send_feishu,
     write_outputs,
+)
+from scripts.analysis.livermore_v31 import (
+    load_quantdb_financial_snapshots,
+    load_strategy_config,
 )
 
 
@@ -41,9 +48,7 @@ DEFAULT_OUTPUT_DIR = "/data/uploads/reports/ths-concept-rotation"
 DEFAULT_CACHE_DIR = "/data/cache/ths-concept-rotation"
 DEFAULT_PUBLIC_BASE_URL = "http://192.168.5.10:18000"
 THS_PUBLIC_INDEX_URL = "https://q.10jqka.com.cn/gn/"
-THS_PUBLIC_DETAIL_URL = (
-    "https://q.10jqka.com.cn/gn/detail/page/{page}/code/{code}/"
-)
+THS_PUBLIC_DETAIL_URL = "https://q.10jqka.com.cn/gn/detail/page/{page}/code/{code}/"
 PublicHttpGet = Callable[[str], bytes]
 THS_REPORT_PROFILE = {
     "universe": "同花顺A股概念板块",
@@ -88,6 +93,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-watch", type=int, default=10)
     parser.add_argument("--max-control-picks", type=int, default=10)
     parser.add_argument("--member-cache-days", type=float, default=7.0)
+    parser.add_argument(
+        "--strategy-config",
+        default=os.getenv("LIVERMORE_V31_CONFIG", str(DEFAULT_LIVERMORE_CONFIG_PATH)),
+    )
     return parser.parse_args()
 
 
@@ -113,7 +122,7 @@ def _load_cache(cache_path: Path) -> dict[str, Any]:
 def _decode_ths_page(content: bytes) -> str:
     """Decode Tonghuashun quote pages, which currently declare GBK."""
     charset_match = re.search(
-        br"charset\s*=\s*[\"']?([a-zA-Z0-9_-]+)", content[:4096], re.IGNORECASE
+        rb"charset\s*=\s*[\"']?([a-zA-Z0-9_-]+)", content[:4096], re.IGNORECASE
     )
     declared = (
         charset_match.group(1).decode("ascii", errors="ignore").lower()
@@ -199,8 +208,7 @@ def parse_ths_public_members(content: bytes) -> tuple[list[dict[str, Any]], int]
         page_count = max(1, int(page_info.group(1)))
     else:
         page_numbers = [
-            int(value)
-            for value in re.findall(r"\bpage=[\"'](\d+)[\"']", main)
+            int(value) for value in re.findall(r"\bpage=[\"'](\d+)[\"']", main)
         ]
         page_count = max(page_numbers, default=1)
     return sorted(members.values(), key=lambda item: item["symbol"]), page_count
@@ -244,7 +252,9 @@ def _default_ths_public_get() -> tuple[PublicHttpGet, Callable[[], None]]:
 def _load_ths_public_universe(
     http_get: PublicHttpGet | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    close_http: Callable[[], None] = lambda: None
+    def close_http() -> None:
+        return None
+
     if http_get is None:
         http_get, close_http = _default_ths_public_get()
         throttle_seconds = 0.12
@@ -357,8 +367,7 @@ def _load_ths_tushare_universe(
                 "out_date": item.get("out_date"),
             }
             for item in rows
-            if item.get("con_code")
-            and str(item.get("is_new") or "Y").upper() == "Y"
+            if item.get("con_code") and str(item.get("is_new") or "Y").upper() == "Y"
         ]
         unique = {item["symbol"]: item for item in current}
         memberships[code] = sorted(unique.values(), key=lambda item: item["symbol"])
@@ -442,8 +451,18 @@ def main() -> int:
     )
     cache_dir = Path(args.cache_dir)
     output_dir = Path(args.output_dir)
+    strategy_config = load_strategy_config(args.strategy_config)
     LOGGER.info("Loading local stock history")
-    stock = load_stock_history()
+    stock = load_stock_history(
+        int(strategy_config["selection"]["history_calendar_days"])
+    )
+    latest_stock_date = pd.to_datetime(stock["trade_date"], errors="coerce").max()
+    financial_snapshots, financial_status = load_quantdb_financial_snapshots(
+        strategy_config, as_of_date=latest_stock_date
+    )
+    tech_index_history, benchmark_history, index_status = load_index_inputs(
+        strategy_config, latest_stock_date
+    )
     LOGGER.info("Loading Tonghuashun A-share concepts and membership")
     industries, memberships = load_ths_concept_universe(
         cache_dir, cache_days=args.member_cache_days
@@ -457,6 +476,14 @@ def main() -> int:
         max_watch=args.max_watch,
         max_control_picks=args.max_control_picks,
         report_profile=THS_REPORT_PROFILE,
+        strategy_config=strategy_config,
+        tech_index_history=tech_index_history,
+        benchmark_history=benchmark_history,
+        financial_snapshots=financial_snapshots,
+        strategy_data_status={
+            "indices": index_status,
+            "financial": financial_status,
+        },
     )
     report["data_preflight"] = load_preflight_status(
         str(report["market"]["latest_date"])
