@@ -5,7 +5,7 @@ data_sources:
   daily_history: "local_postgresql/stock_daily_latest"
   daily_upstream_priority: ["mootdx", "tencent", "baostock"]
   index_priority: ["quantdb", "baostock", "tencent", "tushare"]
-  financial_priority: ["quantdb_income", "sina_financial_with_cninfo_timestamp"]
+  financial_priority: ["quantdb_income", "eastmoney_f10", "xueqiu_cookie", "sina_financial_with_cninfo_timestamp"]
   filing_priority: ["cninfo", "local_json_snapshot"]
   market_intelligence: ["eastmoney", "cls", "xueqiu", "ifind", "qmt"]
 
@@ -58,6 +58,7 @@ selection:
 audit:
   require_financial_data_for_buy: true
   require_latest_financial_report: true
+  financial_fallback_max_candidates: 30
   financial_data_dir: "3_financial_data/income"
   forbid_q_single_loss: true
   forbid_deduct_np_loss: true

@@ -22,7 +22,7 @@
 
 - 股票历史日线以本地 PostgreSQL `stock_daily_latest` 为准；上游可由通达信/mootdx、腾讯和 baostock 采集任务维护。
 - 科创50和异动基准指数按 `QuantDB → baostock → 腾讯财经 → Tushare` 自动降级；所有来源最终都由收盘价重新计算小数收益率，避免 `pct_chg` 百分数/小数单位混淆。
-- 财务审核优先读取本地 QuantDB `3_financial_data/income`，只有具备公告时间的记录才允许作为 PIT 审核依据。新浪三表可作为字段补充，但若无法由巨潮公告时间完成 PIT 对齐，不会被当作审核通过。
+- 财务审核优先读取本地 QuantDB `3_financial_data/income`；本地缺失时，按技术得分仅对前 30 个候选从东方财富 F10 补取，并以 `NOTICE_DATE` 和 `REPORT_DATE` 做 PIT 对齐。接口按每秒不超过 1 次限流，并按荐股日缓存。雪球仅在配置有效 Cookie 时作为可选源；新浪三表若无法由巨潮公告时间完成 PIT 对齐，不会被当作审核通过。
 - 东方财富龙虎榜/资金流/板块/涨跌停池、巨潮公告、财联社快讯、雪球实时行情和 iFinD/QMT 授权行情均可作为后续盘中或语义审核输入；当前盘后确定性基线不会在来源不可用时伪造通过状态。
 - 本地 DuckDB、Parquet 和 JSON 快照用于离线回放和断网降级，读取失败会在 `strategy_data_status` 中保留具体原因。
 

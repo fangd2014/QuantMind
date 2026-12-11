@@ -15,6 +15,7 @@ from scripts.analysis.livermore_v31 import (
     load_quantdb_financial_snapshots,
     load_quantdb_index_history,
     load_strategy_config,
+    _parse_eastmoney_financial_rows,
 )
 
 
@@ -286,6 +287,40 @@ def test_financial_loader_accepts_quantdb_vendor_schema(tmp_path: Path) -> None:
     assert snapshots["SZ000001"]["q_net_profit"] == 6.0
     assert snapshots["SZ000001"]["deduct_np"] == 5.0
     assert snapshots["SZ000001"]["net_profit_yoy"] == pytest.approx(50.0)
+
+
+def test_eastmoney_financial_rows_are_point_in_time_and_single_quarter() -> None:
+    rows = [
+        {
+            "REPORT_DATE": "2026-06-30",
+            "NOTICE_DATE": "2026-08-20",
+            "PARENTNETPROFIT": 100.0,
+            "KCFJCXSYJLR": 80.0,
+            "DJD_DPNP_YOY": 10.0,
+        },
+        {
+            "REPORT_DATE": "2026-09-30",
+            "NOTICE_DATE": "2026-10-29",
+            "PARENTNETPROFIT": 160.0,
+            "KCFJCXSYJLR": 125.0,
+            "DJD_DPNP_YOY": 35.0,
+        },
+        {
+            "REPORT_DATE": "2026-12-31",
+            "NOTICE_DATE": "2027-03-20",
+            "PARENTNETPROFIT": 220.0,
+            "KCFJCXSYJLR": 170.0,
+            "DJD_DPNP_YOY": 40.0,
+        },
+    ]
+
+    snapshot = _parse_eastmoney_financial_rows(rows, "SZ000812", "2026-12-11")
+
+    assert snapshot is not None
+    assert snapshot["report_date"] == "2026-09-30"
+    assert snapshot["q_net_profit"] == pytest.approx(60.0)
+    assert snapshot["deduct_np"] == pytest.approx(45.0)
+    assert snapshot["net_profit_yoy"] == pytest.approx(35.0)
 
 
 def test_volume_profile_reports_nearby_overhang() -> None:

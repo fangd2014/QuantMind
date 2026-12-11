@@ -12,8 +12,12 @@ from __future__ import annotations
 import math
 import os
 import re
+import json
+import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -683,6 +687,145 @@ def load_quantdb_financial_snapshots(
         }
     )
     return snapshots, status
+
+
+_EASTMONEY_LAST_REQUEST_AT = 0.0
+
+
+def _parse_eastmoney_financial_rows(
+    rows: list[dict[str, Any]], symbol: str, as_of_date: Any
+) -> dict[str, Any] | None:
+    """Convert Eastmoney F10 cumulative metrics into a PIT quarterly snapshot."""
+    if not rows:
+        return None
+    frame = pd.DataFrame(rows)
+    required = {"REPORT_DATE", "NOTICE_DATE", "PARENTNETPROFIT", "KCFJCXSYJLR"}
+    if not required.issubset(frame.columns):
+        return None
+    frame["_report_date"] = pd.to_datetime(frame["REPORT_DATE"], errors="coerce")
+    frame["_announce_ts"] = pd.to_datetime(frame["NOTICE_DATE"], errors="coerce")
+    cutoff = pd.Timestamp(as_of_date).normalize() + pd.Timedelta(days=1)
+    frame = frame[
+        frame["_report_date"].notna()
+        & frame["_announce_ts"].notna()
+        & (frame["_announce_ts"] < cutoff)
+    ].copy()
+    if frame.empty:
+        return None
+    frame = frame.sort_values(["_report_date", "_announce_ts"])
+    frame = frame.drop_duplicates("_report_date", keep="last")
+    row = frame.iloc[-1]
+
+    def single_quarter(column: str, current: pd.Series) -> float | None:
+        value = _finite(current.get(column))
+        report_date = pd.Timestamp(current["_report_date"])
+        if value is None:
+            return None
+        quarter = report_date.month // 3
+        if quarter == 1:
+            return value
+        previous_end = pd.Timestamp(
+            report_date.year, (quarter - 1) * 3, 1
+        ) + pd.offsets.MonthEnd(0)
+        previous = frame[frame["_report_date"].dt.normalize() == previous_end].tail(1)
+        previous_value = _finite(previous.iloc[-1].get(column)) if not previous.empty else None
+        return value - previous_value if previous_value is not None else None
+
+    q_profit = single_quarter("PARENTNETPROFIT", row)
+    deduct_np = single_quarter("KCFJCXSYJLR", row)
+    profit_yoy = _finite(row.get("DJD_DPNP_YOY"))
+    return {
+        "symbol": symbol,
+        "source": "eastmoney_f10",
+        "announce_ts": pd.Timestamp(row["_announce_ts"]).isoformat(),
+        "report_date": str(pd.Timestamp(row["_report_date"]).date()),
+        "q_net_profit": q_profit,
+        "deduct_np": deduct_np,
+        "net_profit_yoy": profit_yoy,
+    }
+
+
+def load_eastmoney_financial_snapshot(
+    symbol: str,
+    as_of_date: Any,
+    *,
+    cache_dir: str | Path | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Fetch one PIT financial snapshot from Eastmoney with daily disk caching."""
+    normalized = normalize_symbol(symbol)
+    status: dict[str, Any] = {"source": "eastmoney_f10", "status": "unavailable"}
+    if not normalized:
+        status["reason"] = f"非法股票代码：{symbol}"
+        return None, status
+    report_day = str(pd.Timestamp(as_of_date).date())
+    cache_path = Path(cache_dir) / f"{normalized}.json" if cache_dir else None
+    if cache_path and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("as_of_date") == report_day and cached.get("snapshot"):
+                status.update({"status": "ok", "cached": True})
+                return cached["snapshot"], status
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+
+    suffix = normalized[2:]
+    secucode = f"{suffix}.{normalized[:2]}"
+    params = urllib.parse.urlencode(
+        {
+            "reportName": "RPT_F10_FINANCE_MAINFINADATA",
+            "columns": "ALL",
+            "filter": f'(SECUCODE="{secucode}")',
+            "pageNumber": "1",
+            "pageSize": "12",
+            "sortTypes": "-1",
+            "sortColumns": "REPORT_DATE",
+            "source": "HSF10",
+            "client": "PC",
+        }
+    )
+    url = f"https://datacenter.eastmoney.com/securities/api/data/v1/get?{params}"
+    global _EASTMONEY_LAST_REQUEST_AT
+    delay = 1.1 - (time.monotonic() - _EASTMONEY_LAST_REQUEST_AT)
+    if delay > 0:
+        time.sleep(delay)
+    try:
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://data.eastmoney.com/"},
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        _EASTMONEY_LAST_REQUEST_AT = time.monotonic()
+        rows = ((payload.get("result") or {}).get("data") or [])
+        snapshot = _parse_eastmoney_financial_rows(rows, normalized, as_of_date)
+        if not snapshot:
+            status["reason"] = "东方财富未返回荐股日前可用的完整财务记录"
+            return None, status
+        status.update(
+            {
+                "status": "ok",
+                "cached": False,
+                "report_date": snapshot["report_date"],
+                "announce_ts": snapshot["announce_ts"],
+            }
+        )
+        if cache_path:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = cache_path.with_suffix(".tmp")
+            temp_path.write_text(
+                json.dumps(
+                    {"as_of_date": report_day, "snapshot": snapshot},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            temp_path.replace(cache_path)
+        return snapshot, status
+    except Exception as exc:
+        _EASTMONEY_LAST_REQUEST_AT = time.monotonic()
+        status["reason"] = f"东方财富请求失败：{type(exc).__name__}: {exc}"
+        return None, status
 
 
 def _finite(value: Any, default: float | None = None) -> float | None:
@@ -1364,6 +1507,7 @@ def build_livermore_recommendations(
     tech_index_history: pd.DataFrame | None = None,
     benchmark_history: pd.DataFrame | None = None,
     financial_snapshots: dict[str, dict[str, Any]] | None = None,
+    financial_snapshot_loader: Callable[[str, Any], dict[str, Any] | None] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Build unique Top-5 buy cards plus an audited observation list."""
     featured = prepare_livermore_features(history, config, benchmark_history)
@@ -1379,7 +1523,7 @@ def build_livermore_recommendations(
     if "eligible" in eligible:
         eligible = eligible[eligible["eligible"]]
     eligible = eligible.sort_values("score", ascending=False)
-    all_cards: list[dict[str, Any]] = []
+    all_contexts: list[dict[str, Any]] = []
     seen_industry_symbol: set[tuple[str, str]] = set()
     histories = {
         str(symbol): values for symbol, values in featured.groupby("symbol", sort=False)
@@ -1436,22 +1580,63 @@ def build_livermore_recommendations(
                 financials.get(str(symbol)),
                 config,
             )
-            all_cards.append(
-                _decision_card(
-                    row, industry, pool_scores, audit_result, tech_gate, config
-                )
+            card = _decision_card(
+                row, industry, pool_scores, audit_result, tech_gate, config
+            )
+            all_contexts.append(
+                {
+                    "card": card,
+                    "row": row,
+                    "industry": industry,
+                    "pool_scores": pool_scores,
+                    "history": stock_history,
+                }
             )
 
     # A stock may belong to multiple overlapping concepts/industries.  Keep the
     # strongest card so that the final recommendation list is unique.
     deduplicated: dict[str, dict[str, Any]] = {}
-    for card in all_cards:
+    for context in all_contexts:
+        card = context["card"]
         existing = deduplicated.get(card["symbol"])
-        if existing is None or card["stock_score"] > existing["stock_score"]:
-            deduplicated[card["symbol"]] = card
-    ranked = sorted(
-        deduplicated.values(), key=lambda item: item["stock_score"], reverse=True
+        if existing is None or card["stock_score"] > existing["card"]["stock_score"]:
+            deduplicated[card["symbol"]] = context
+    ranked_contexts = sorted(
+        deduplicated.values(),
+        key=lambda item: item["card"]["stock_score"],
+        reverse=True,
     )
+    fallback_attempted = 0
+    fallback_loaded = 0
+    fallback_limit = int(config["audit"].get("financial_fallback_max_candidates", 30))
+    if financial_snapshot_loader:
+        for context in ranked_contexts[:fallback_limit]:
+            symbol = str(context["card"]["symbol"])
+            if financials.get(symbol):
+                continue
+            fallback_attempted += 1
+            snapshot = financial_snapshot_loader(symbol, latest_date)
+            if not snapshot:
+                continue
+            fallback_loaded += 1
+            financials[symbol] = snapshot
+            audit_result = _audit_candidate(
+                context["row"],
+                context["history"],
+                str(context["industry"]["name"]),
+                tech_gate,
+                snapshot,
+                config,
+            )
+            context["card"] = _decision_card(
+                context["row"],
+                context["industry"],
+                context["pool_scores"],
+                audit_result,
+                tech_gate,
+                config,
+            )
+    ranked = [context["card"] for context in ranked_contexts]
     passed = [item for item in ranked if item["audit_status"] == "pass"]
     watch = [item for item in ranked if item["audit_status"] != "pass"]
 
@@ -1511,6 +1696,8 @@ def build_livermore_recommendations(
         "selected_20cm_count": selected_20cm,
         "constraint_unmet": constraints,
         "financial_snapshot_count": len(financials),
+        "financial_fallback_attempted": fallback_attempted,
+        "financial_fallback_loaded": fallback_loaded,
         "deterministic_only": True,
     }
     return selected, watch_candidates, metadata

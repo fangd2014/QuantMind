@@ -39,6 +39,7 @@ from scripts.analysis.livermore_v31 import (
     DEFAULT_CONFIG_PATH as DEFAULT_LIVERMORE_CONFIG_PATH,
     build_livermore_recommendations,
     load_baostock_index_bundle,
+    load_eastmoney_financial_snapshot,
     load_quantdb_benchmark_history,
     load_quantdb_financial_snapshots,
     load_quantdb_index_history,
@@ -1475,6 +1476,7 @@ def build_report(
     tech_index_history: pd.DataFrame | None = None,
     benchmark_history: pd.DataFrame | None = None,
     financial_snapshots: dict[str, dict[str, Any]] | None = None,
+    financial_snapshot_loader: Callable[[str, Any], dict[str, Any] | None] | None = None,
     strategy_data_status: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], pd.DataFrame]:
     prepared = prepare_stock_history(stock)
@@ -1496,6 +1498,7 @@ def build_report(
         tech_index_history=tech_index_history,
         benchmark_history=benchmark_history,
         financial_snapshots=financial_snapshots,
+        financial_snapshot_loader=financial_snapshot_loader,
     )
     control_picks = build_leading_control_picks(
         boards, latest, member_sets, limit=max_control_picks
@@ -2937,6 +2940,16 @@ def main() -> int:
     financial_snapshots, financial_status = load_quantdb_financial_snapshots(
         strategy_config, as_of_date=latest_stock_date
     )
+    fallback_attempts: dict[str, dict[str, Any]] = {}
+
+    def financial_fallback(symbol: str, as_of_date: Any) -> dict[str, Any] | None:
+        snapshot, status = load_eastmoney_financial_snapshot(
+            symbol,
+            as_of_date,
+            cache_dir=cache_dir / "eastmoney-financial",
+        )
+        fallback_attempts[symbol] = status
+        return snapshot
     tech_index_history, benchmark_history, index_status = load_index_inputs(
         strategy_config, latest_stock_date
     )
@@ -2956,11 +2969,17 @@ def main() -> int:
         tech_index_history=tech_index_history,
         benchmark_history=benchmark_history,
         financial_snapshots=financial_snapshots,
+        financial_snapshot_loader=financial_fallback,
         strategy_data_status={
             "indices": index_status,
             "financial": financial_status,
+            "financial_fallback": {
+                "priority": ["quantdb_income", "eastmoney_f10"],
+                "attempts": fallback_attempts,
+            },
         },
     )
+    report["strategy_data_status"]["financial_fallback"]["attempts"] = fallback_attempts
     report["data_preflight"] = preflight_status
     pdf_path, _latest_pdf_path, html_path, _latest_html_path = write_outputs(
         report, boards, output_dir
