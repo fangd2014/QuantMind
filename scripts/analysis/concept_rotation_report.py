@@ -44,6 +44,7 @@ from scripts.analysis.livermore_v31 import (
     load_quantdb_financial_snapshots,
     load_quantdb_index_history,
     load_strategy_config,
+    xueqiu_url,
 )
 
 
@@ -1366,6 +1367,7 @@ def build_leading_control_picks(
                 {
                     "symbol": str(symbol),
                     "stock_name": name,
+                    "xueqiu_url": xueqiu_url(str(symbol)),
                     "industry_code": str(industry["code"]),
                     "industry_name": str(industry["name"]),
                     "industry_score": float(industry["score"]),
@@ -1945,6 +1947,7 @@ def render_report_pdf(report: dict[str, Any], target: Path) -> None:
         ["代码/名称", board_label, "阶段/主力意图", "控盘分", "推荐理由 / 失效条件"]
     ]
     for item in report.get("leading_control_picks", []):
+        stock_url = item.get("xueqiu_url") or xueqiu_url(item["symbol"])
         risk_note = item.get("risk_note")
         intent = item.get("main_force_intent") or item.get("stage") or "待确认"
         confidence = item.get("intent_confidence") or "低"
@@ -1957,7 +1960,8 @@ def render_report_pdf(report: dict[str, Any], target: Path) -> None:
             reason = f"{reason}\n风险：{risk_note}"
         control_rows.append(
             [
-                f"{item['symbol']}\n{item['stock_name']}",
+                f'<link href="{stock_url}">'
+                f"{item['symbol']}<br/>{item['stock_name']}</link>",
                 item["industry_name"],
                 f"{item['stage']}\n{intent}（{confidence}）\n"
                 f"{item.get('action_label', '次日关注')}",
@@ -2014,6 +2018,7 @@ def render_report_pdf(report: dict[str, Any], target: Path) -> None:
         ["代码/名称", "三池/审核", "均线/压制", "异动", "执行价位", "触发与失效"]
     ]
     for item in report.get("buy_candidates", []):
+        stock_url = item.get("xueqiu_url") or xueqiu_url(item["symbol"])
         moving = item.get("moving_averages") or {}
         ma20 = moving.get("ma20")
         ma60 = moving.get("ma60")
@@ -2046,7 +2051,8 @@ def render_report_pdf(report: dict[str, Any], target: Path) -> None:
         )
         buy_rows.append(
             [
-                f"{item['symbol']}\n{item['stock_name']}",
+                f'<link href="{stock_url}">{item["symbol"]}<br/>'
+                f'{item["stock_name"]}</link>',
                 audit_text,
                 ma_text,
                 abnormal_text,
@@ -2067,12 +2073,14 @@ def render_report_pdf(report: dict[str, Any], target: Path) -> None:
     )
     watch_rows = [["代码/名称", board_label, "三池", "审核", "得分", "降级/否决原因"]]
     for item in report.get("watchlist", []):
+        stock_url = item.get("xueqiu_url") or xueqiu_url(item["symbol"])
         reasons = list(item.get("veto_reasons") or []) + list(
             item.get("unavailable_reasons") or []
         )
         watch_rows.append(
             [
-                f"{item['symbol']}\n{item['stock_name']}",
+                f'<link href="{stock_url}">{item["symbol"]}<br/>'
+                f'{item["stock_name"]}</link>',
                 item["industry_name"],
                 item.get("pool") or "旧版观察",
                 item.get("audit_status") or "watch",
@@ -2378,10 +2386,15 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
         reason = escape(str(item.get("reason") or "-"))
         invalidation = escape(str(item.get("invalidation") or "-"))
         risk_note = escape(str(item.get("risk_note") or ""))
+        xueqiu = escape(
+            str(item.get("xueqiu_url") or xueqiu_url(symbol)),
+            quote=True,
+        )
         risk_html = f"<small>风险：{risk_note}</small>" if risk_note else ""
         control_rows.append(
             "<tr>"
-            f"<td><strong>{stock_name}</strong><small>{symbol}</small></td>"
+            f'<td><a href="{xueqiu}" target="_blank" rel="noopener noreferrer">'
+            f"<strong>{stock_name}</strong></a><small>{symbol}</small></td>"
             f"<td>{industry_name}</td>"
             f'<td><span class="stage-tag">{stage}</span>'
             f"<small>主力意图：{intent}（{confidence}）</small>"
@@ -2412,7 +2425,9 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
                 "；".join(str(value) for value in reasons)
                 or str(item.get("unmet_conditions") or "审核通过")
             )
-            xueqiu = escape(str(item.get("xueqiu_url") or "#"), quote=True)
+            xueqiu = escape(
+                str(item.get("xueqiu_url") or xueqiu_url(symbol)), quote=True
+            )
             overhang = item.get("overhang_upside_pct")
             overhang_text = (
                 f"{float(overhang):.1f}%" if overhang is not None else "不可用"
@@ -2776,7 +2791,14 @@ def build_feishu_payload(
                         f"理由：{item['reason']}\n"
                         f"失效：{item['invalidation']}{risk_note}"
                     ),
-                }
+                },
+                {
+                    "tag": "a",
+                    "text": "雪球行情",
+                    "href": str(
+                        item.get("xueqiu_url") or xueqiu_url(item["symbol"])
+                    ),
+                },
             ]
         )
     content = [
