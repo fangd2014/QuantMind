@@ -2376,9 +2376,10 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
             f'<td class="numeric">{number(item, "score"):.1f}</td>'
             f'<td class="numeric">{number(item, "breadth20"):.1%}</td>'
             f'<td class="numeric">{number(item, "breadth_delta5"):+.1%}</td>'
-            f'<td><a href="{leader_url}" target="_blank" '
-            f'rel="noopener noreferrer">{leader_name}</a>'
-            f"<small>{leader_symbol} · {confirmation}</small></td>"
+            f'<td><a class="stock-link" href="{leader_url}" target="_blank" '
+            f'rel="noopener noreferrer"><strong>{leader_name}</strong>'
+            f"<small>{leader_symbol} · 雪球行情 ↗</small></a>"
+            f"<small>{confirmation}</small></td>"
             "</tr>"
         )
     focus_table_rows = "".join(focus_rows) or (
@@ -2406,8 +2407,9 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
         risk_html = f"<small>风险：{risk_note}</small>" if risk_note else ""
         control_rows.append(
             "<tr>"
-            f'<td><a href="{xueqiu}" target="_blank" rel="noopener noreferrer">'
-            f"<strong>{stock_name}</strong></a><small>{symbol}</small></td>"
+            f'<td><a class="stock-link" href="{xueqiu}" target="_blank" '
+            f'rel="noopener noreferrer"><strong>{stock_name}</strong>'
+            f"<small>{symbol} · 雪球行情 ↗</small></a></td>"
             f"<td>{industry_name}</td>"
             f'<td><span class="stage-tag">{stage}</span>'
             f"<small>主力意图：{intent}（{confidence}）</small>"
@@ -2460,7 +2462,9 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
             )
             rows.append(
                 "<tr>"
-                f'<td><a href="{xueqiu}" target="_blank" rel="noopener noreferrer"><strong>{stock_name}</strong></a><small>{symbol}</small></td>'
+                f'<td><a class="stock-link" href="{xueqiu}" target="_blank" '
+                f'rel="noopener noreferrer"><strong>{stock_name}</strong>'
+                f"<small>{symbol} · 雪球行情 ↗</small></a></td>"
                 f"<td>{industry_name}<small>{pool}</small></td>"
                 f'<td><span class="quadrant-tag">{status}</span><small>{reason}</small></td>'
                 f'<td class="numeric">{number(item, "stock_score"):.1f}</td>'
@@ -2489,7 +2493,7 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
   <meta name="description" content="QuantMind {quadrant_title}日报">
   <title>QuantMind {report_title} {report_date}</title>
   <style>
-    :root {{ color-scheme: light dark; --bg:#f3f6f9; --surface:#fff; --text:#172235; --muted:#647085; --border:#dce3ea; --accent:#173a5e; --soft:#eaf0f5; }}
+    :root {{ color-scheme: light dark; --bg:#f3f6f9; --surface:#fff; --text:#172235; --muted:#647085; --border:#dce3ea; --accent:#173a5e; --link:#0969da; --soft:#eaf0f5; }}
     * {{ box-sizing:border-box; }}
     body {{ margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; }}
     main {{ width:min(1480px,100%); margin:0 auto; padding:26px; }}
@@ -2533,6 +2537,10 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
     th,td {{ padding:12px 10px; border-bottom:1px solid var(--border); text-align:left; vertical-align:middle; }}
     th {{ color:var(--muted); font-size:13px; font-weight:600; }}
     td small {{ display:block; margin-top:3px; color:var(--muted); }}
+    .stock-link {{ display:inline-flex; flex-direction:column; align-items:flex-start; color:var(--link); font-weight:650; text-decoration:underline; text-decoration-thickness:1px; text-underline-offset:3px; }}
+    .stock-link small {{ color:var(--link); font-weight:500; text-decoration:none; }}
+    .stock-link:hover {{ filter:brightness(.8); text-decoration-thickness:2px; }}
+    .stock-link:focus-visible {{ outline:3px solid color-mix(in srgb,var(--link) 30%,transparent); outline-offset:3px; border-radius:3px; }}
     .numeric {{ text-align:right; font-variant-numeric:tabular-nums; }}
     .industry-link {{ min-height:0; padding:0; border:0; border-radius:0; background:transparent; color:var(--accent); font-weight:650; }}
     .industry-link:hover {{ text-decoration:underline; }}
@@ -2542,7 +2550,7 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
     #leading-control-picks td:last-child {{ min-width:420px; line-height:1.55; }}
     .empty-row {{ color:var(--muted); text-align:center; }}
     footer {{ margin-top:17px; color:var(--muted); font-size:13px; line-height:1.65; }}
-    @media (prefers-color-scheme:dark) {{ :root {{ --bg:#101722; --surface:#172130; --text:#edf3f8; --muted:#aab6c4; --border:#2d3a4a; --accent:#85baf0; --soft:#202d3e; }} .panel {{ box-shadow:none; }} }}
+    @media (prefers-color-scheme:dark) {{ :root {{ --bg:#101722; --surface:#172130; --text:#edf3f8; --muted:#aab6c4; --border:#2d3a4a; --accent:#85baf0; --link:#85baf0; --soft:#202d3e; }} .panel {{ box-shadow:none; }} }}
     @media (max-width:900px) {{ main {{ padding:18px; }} header {{ align-items:flex-start; flex-direction:column; }} .workspace {{ grid-template-columns:1fr; }} .detail {{ position:static; }} .count {{ width:100%; margin-left:0; }} }}
     @media (max-width:520px) {{ main {{ padding:12px; }} .toolbar > * {{ flex:1 1 100%; }} #rrg-chart {{ min-height:430px; }} dl {{ grid-template-columns:1fr; }} .metric:nth-child(odd) {{ padding-right:0; }} }}
   </style>
@@ -2590,7 +2598,7 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
         <div class="metric"><dt>5日扩散变化</dt><dd id="detail-delta">-</dd></div>
         <div class="metric"><dt>成分覆盖</dt><dd id="detail-coverage">-</dd></div>
       </dl>
-      <div class="leader"><span class="meta">板块龙头</span><strong><a id="detail-leader" target="_blank" rel="noopener noreferrer">-</a></strong><span id="detail-confirmation" class="badge">待确认</span></div>
+      <div class="leader"><span class="meta">板块龙头</span><strong><a id="detail-leader" class="stock-link" target="_blank" rel="noopener noreferrer">-</a></strong><span id="detail-confirmation" class="badge">待确认</span></div>
       <div id="detail-eligible" class="badge">未进入严格候选</div>
     </aside>
   </div>
@@ -2661,7 +2669,7 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
     document.getElementById("detail-coverage").textContent = `${{Math.round(value(item,"mapped_count"))}} / ${{Math.round(value(item,"member_count"))}} (${{percent(value(item,"coverage"))}})`;
     const leaderLink = document.getElementById("detail-leader");
     const leaderSymbol = String(item.leader_symbol || "").toUpperCase();
-    leaderLink.textContent = `${{item.leader_name || "待识别"}} · ${{leaderSymbol || "-"}}`;
+    leaderLink.textContent = `${{item.leader_name || "待识别"}} · ${{leaderSymbol || "-"}} · 雪球行情 ↗`;
     if (leaderSymbol) {{
       leaderLink.href = `https://xueqiu.com/S/${{encodeURIComponent(leaderSymbol)}}`;
       leaderLink.removeAttribute("aria-disabled");
