@@ -679,6 +679,9 @@ def test_render_interactive_html_contains_filters_and_board_data(
     assert 'id="leading-control-picks"' in html
     assert "领先区控盘阶段关注" in html
     assert "20日上涨/下跌成交额比1.32" in html
+    assert 'href="https://xueqiu.com/S/SH600001"' in html
+    assert 'id="detail-leader"' in html
+    assert "leaderLink.href" in html
     assert "领先区 / 改善区行业清单" in html
     assert 'id="board-search"' in html
     assert 'id="quadrant-filter"' in html

@@ -1994,6 +1994,16 @@ def render_report_pdf(report: dict[str, Any], target: Path) -> None:
         [board_label, "区域", "得分", "扩散度", "5日变化", "板块龙头", "确认"]
     ]
     for item in report.get("focus_industries", []):
+        leader_symbol = str(item.get("leader_symbol") or "-")
+        leader_name = str(item.get("leader_name") or "待识别")
+        leader_url = (
+            xueqiu_url(leader_symbol) if normalize_symbol(leader_symbol) else None
+        )
+        leader_cell = (
+            f'<link href="{leader_url}">{leader_name}<br/>{leader_symbol}</link>'
+            if leader_url
+            else f"{leader_name}<br/>{leader_symbol}"
+        )
         board_rows.append(
             [
                 item["name"],
@@ -2001,7 +2011,7 @@ def render_report_pdf(report: dict[str, Any], target: Path) -> None:
                 f"{item['score']:.1f}",
                 f"{item['breadth20']:.1%}",
                 f"{item['breadth_delta5']:+.1%}",
-                item["leader_name"],
+                leader_cell,
                 "是" if item["leader_confirmed"] else "待确认",
             ]
         )
@@ -2352,9 +2362,10 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
         code = escape(str(item.get("code") or "-"), quote=True)
         name = escape(str(item.get("name") or "未命名"))
         quadrant = escape(str(item.get("quadrant") or "未知"))
-        leader = escape(
-            f"{item.get('leader_name') or '待识别'} · "
-            f"{item.get('leader_symbol') or '-'}"
+        leader_name = escape(str(item.get("leader_name") or "待识别"))
+        leader_symbol = escape(str(item.get("leader_symbol") or "-"))
+        leader_url = escape(
+            xueqiu_url(str(item.get("leader_symbol") or "")), quote=True
         )
         confirmation = "已确认" if item.get("leader_confirmed") else "待确认"
         focus_rows.append(
@@ -2365,7 +2376,9 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
             f'<td class="numeric">{number(item, "score"):.1f}</td>'
             f'<td class="numeric">{number(item, "breadth20"):.1%}</td>'
             f'<td class="numeric">{number(item, "breadth_delta5"):+.1%}</td>'
-            f"<td>{leader}<small>{confirmation}</small></td>"
+            f'<td><a href="{leader_url}" target="_blank" '
+            f'rel="noopener noreferrer">{leader_name}</a>'
+            f"<small>{leader_symbol} · {confirmation}</small></td>"
             "</tr>"
         )
     focus_table_rows = "".join(focus_rows) or (
@@ -2577,7 +2590,7 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
         <div class="metric"><dt>5日扩散变化</dt><dd id="detail-delta">-</dd></div>
         <div class="metric"><dt>成分覆盖</dt><dd id="detail-coverage">-</dd></div>
       </dl>
-      <div class="leader"><span class="meta">板块龙头</span><strong id="detail-leader">-</strong><span id="detail-confirmation" class="badge">待确认</span></div>
+      <div class="leader"><span class="meta">板块龙头</span><strong><a id="detail-leader" target="_blank" rel="noopener noreferrer">-</a></strong><span id="detail-confirmation" class="badge">待确认</span></div>
       <div id="detail-eligible" class="badge">未进入严格候选</div>
     </aside>
   </div>
@@ -2646,7 +2659,16 @@ def render_interactive_html(report: dict[str, Any], target: Path) -> None:
     document.getElementById("detail-breadth").textContent = percent(value(item,"breadth20"));
     document.getElementById("detail-delta").textContent = signedPercent(value(item,"breadth_delta5"));
     document.getElementById("detail-coverage").textContent = `${{Math.round(value(item,"mapped_count"))}} / ${{Math.round(value(item,"member_count"))}} (${{percent(value(item,"coverage"))}})`;
-    document.getElementById("detail-leader").textContent = `${{item.leader_name || "待识别"}} · ${{item.leader_symbol || "-"}}`;
+    const leaderLink = document.getElementById("detail-leader");
+    const leaderSymbol = String(item.leader_symbol || "").toUpperCase();
+    leaderLink.textContent = `${{item.leader_name || "待识别"}} · ${{leaderSymbol || "-"}}`;
+    if (leaderSymbol) {{
+      leaderLink.href = `https://xueqiu.com/S/${{encodeURIComponent(leaderSymbol)}}`;
+      leaderLink.removeAttribute("aria-disabled");
+    }} else {{
+      leaderLink.removeAttribute("href");
+      leaderLink.setAttribute("aria-disabled", "true");
+    }}
     document.getElementById("detail-confirmation").textContent = item.leader_confirmed ? "龙头已确认" : "龙头待确认";
     document.getElementById("detail-eligible").textContent = item.eligible ? "进入严格候选" : "未进入严格候选";
   }}
